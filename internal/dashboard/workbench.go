@@ -167,6 +167,18 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 		request = map[string]any{"operation": "batches"}
 	case path == "families" && r.Method == "GET":
 		request = map[string]any{"operation": "families"}
+	case path == "backups" && r.Method == "GET":
+		request = map[string]any{"operation": "backup_status"}
+	case path == "backups" && r.Method == "POST":
+		if err := s.syncWorkbenchAccounts(ctx); err != nil {
+			workbenchError(w, err)
+			return
+		}
+		if err := privatefs.EnsureDir(filepath.Join(s.config.Dir, "workbench-backups")); err != nil {
+			workbenchError(w, errors.New("backup_directory_unavailable"))
+			return
+		}
+		request = map[string]any{"operation": "backup", "panelRoot": s.registerRoot()}
 	case path == "batches" && r.Method == "POST":
 		var body struct {
 			RequestKey string   `json:"requestKey"`
@@ -199,6 +211,9 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 			workbenchError(w, err)
 			return
 		}
+		// A failed pre-migration backup leaves JSON authoritative. Account
+		// inspection remains available; maintenance reports the backup failure.
+		_ = s.migrateWorkbenchRegistry(ctx)
 		var rows []map[string]any
 		if err := s.workbenchCall(ctx, map[string]any{"operation": "accounts"}, &rows); err != nil {
 			workbenchError(w, err)
@@ -255,6 +270,7 @@ func (s *Server) finishWorkbench(ctx context.Context, task workbenchTask, state,
 
 func (s *Server) maintainWorkbench(ctx context.Context) {
 	var unlock func()
+	var backupChecked time.Time
 	defer func() {
 		if unlock != nil {
 			unlock()
@@ -273,7 +289,7 @@ func (s *Server) maintainWorkbench(ctx context.Context) {
 		}
 		if unlock == nil {
 			var err error
-			unlock, err = lockWorkbenchScheduler(filepath.Join(s.workbenchRoot(), ".scheduler.lock"))
+			unlock, err = lockWorkbenchScheduler(filepath.Join(s.config.Dir, ".workbench-scheduler.lock"))
 			if err != nil {
 				continue
 			}
@@ -284,12 +300,39 @@ func (s *Server) maintainWorkbench(ctx context.Context) {
 		if err := s.workbenchCall(ctx, map[string]any{"operation": "recover"}, &recovery); err != nil || recovery.Busy {
 			continue
 		}
+		if time.Since(backupChecked) >= time.Minute {
+			backupChecked = time.Now()
+			s.maintainWorkbenchBackup(ctx)
+		}
 		var task workbenchTask
 		if err := s.workbenchCall(ctx, map[string]any{"operation": "claim"}, &task); err != nil || task.ID == "" {
 			continue
 		}
 		s.executeWorkbenchTask(ctx, task)
 	}
+}
+
+func (s *Server) maintainWorkbenchBackup(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+	defer cancel()
+	var status struct {
+		Backups []struct {
+			Created float64 `json:"createdAt"`
+		} `json:"backups"`
+	}
+	if s.workbenchCall(ctx, map[string]any{"operation": "backup_status"}, &status) != nil {
+		return
+	}
+	if len(status.Backups) > 0 && time.Since(time.Unix(int64(status.Backups[0].Created), 0)) < time.Hour {
+		return
+	}
+	if privatefs.EnsureDir(filepath.Join(s.config.Dir, "workbench-backups")) != nil || s.syncWorkbenchAccounts(ctx) != nil {
+		return
+	}
+	if s.migrateWorkbenchRegistry(ctx) != nil {
+		return
+	}
+	_ = s.workbenchCall(ctx, map[string]any{"operation": "backup", "panelRoot": s.registerRoot()}, nil)
 }
 
 func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {

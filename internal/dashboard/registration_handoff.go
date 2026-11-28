@@ -76,7 +76,7 @@ func (s *Server) attachRegistration(id string, input handoffInput) (*Account, er
 	for _, a := range append(append([]*Account(nil), s.accounts...), account) {
 		entries = append(entries, &registryEntry{ID: a.ID, Name: a.Name, AppleID: a.AppleID, Dir: a.Dir, CreatedAt: a.CreatedAt})
 	}
-	if err := saveRegistry(s.config.Dir, entries); err != nil {
+	if err := s.saveAccountRegistry(entries); err != nil {
 		return nil, err
 	}
 	s.accounts = append(s.accounts, account)

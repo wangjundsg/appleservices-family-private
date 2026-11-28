@@ -5,11 +5,14 @@ executors before invoking it. Archives and manifests contain private data.
 """
 from contextlib import closing, contextmanager
 import hashlib
+import datetime as dt
+import ctypes
 import json
 import os
 from pathlib import Path, PurePosixPath
 import sqlite3
 import tempfile
+import time
 import uuid
 import zipfile
 
@@ -18,6 +21,33 @@ from workbench_store import Store, encode
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def inherit_private_acl(source, target):
+    """Keep the protected source ACL when staging outside its directory."""
+    if os.name != 'nt':
+        Path(target).chmod(0o700)
+        return
+    from ctypes import wintypes
+    advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    pointer = ctypes.c_void_p
+    advapi.GetNamedSecurityInfoW.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+                                           pointer, pointer, ctypes.POINTER(pointer), pointer, ctypes.POINTER(pointer)]
+    advapi.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi.SetNamedSecurityInfoW.argtypes = [wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+                                           pointer, pointer, pointer, pointer]
+    advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel.LocalFree.argtypes = [pointer]
+    kernel.LocalFree.restype = pointer
+    acl, descriptor = pointer(), pointer()
+    if advapi.GetNamedSecurityInfoW(str(source), 1, 4, None, None, ctypes.byref(acl), None, ctypes.byref(descriptor)):
+        raise ValueError('private_backup_permissions_unavailable')
+    try:
+        if not acl or advapi.SetNamedSecurityInfoW(str(target), 1, 4 | 0x80000000, None, None, acl, None):
+            raise ValueError('private_backup_permissions_unavailable')
+    finally:
+        kernel.LocalFree(descriptor)
 
 
 def asset_path(root, name):
@@ -93,11 +123,11 @@ class Backups:
                 raise ValueError('invalid_backup_name')
         return value['backups']
 
-    def create(self):
+    def create(self, *, live_assets=False, panel_root=None):
         with exclusive_file(self.directory / '.maintenance.lock'):
-            return self._create()
+            return self._create(live_assets=live_assets, panel_root=panel_root)
 
-    def _create(self):
+    def _create(self, *, live_assets=False, panel_root=None):
         previous = self.list()
         name = 'backup-' + uuid.uuid4().hex + '.zip'
         destination = self.directory / name
@@ -109,13 +139,30 @@ class Backups:
                 # The writer transaction excludes ledger/asset reference changes.
                 with self.store.connection() as source, closing(sqlite3.connect(database)) as target:
                     source.backup(target)
-                files = {'workbench.sqlite3': database.read_bytes()}
+                files = {}
                 for row in writer.execute('SELECT path,sha256 FROM assets'):
+                    if live_assets and row['path'].startswith('assets/accounts/'):
+                        continue # Re-capture identities updated since a restore.
                     content = asset_path(self.store.root, row['path']).read_bytes()
                     if digest(content) != row['sha256']:
                         raise ValueError('asset_changed_requires_snapshot')
                     files[row['path']] = content
-                manifest = {'version': 1, 'files': {key: digest(value) for key, value in files.items()}}
+                if live_assets:
+                    from workbench_assets import capture_accounts
+                    captured = capture_accounts(database, self.store.root, panel_root)
+                    # The archived database owns these references. Live storage
+                    # never becomes dependent on an intermediate snapshot copy.
+                    files.update(captured.files)
+                    with closing(sqlite3.connect(database)) as target:
+                        target.execute('DELETE FROM assets')
+                        target.execute('PRAGMA foreign_keys=ON')
+                        target.executemany('INSERT INTO assets(path,account_id,sha256) VALUES(?,?,?)',
+                                           [(key, key.split('/')[2] if key.startswith('assets/accounts/') else None, digest(value)) for key, value in files.items()])
+                        target.commit()
+                    captured.verify()
+                files['workbench.sqlite3'] = database.read_bytes()
+                manifest = {'version': 1, 'created_at': time.time(), 'live_assets': live_assets,
+                            'files': {key: digest(value) for key, value in files.items()}}
                 archive = temp / 'bundle.zip'
                 with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as output:
                     output.writestr('manifest.json', encode(manifest))
@@ -151,6 +198,7 @@ class Backups:
                 raise ValueError('unlisted_backup_entry')
             with tempfile.TemporaryDirectory(prefix='workbench-verify-') as temp:
                 target = Path(extract_to or temp)
+                inherit_private_acl(Path(archive).parent, target)
                 for name, checksum in manifest['files'].items():
                     path = target / name if name == 'workbench.sqlite3' else asset_path(target, name)
                     content = bundle.read(name)
@@ -169,7 +217,7 @@ class Backups:
                     db.close()
         return manifest
 
-    def restore(self, name, *, offline=False):
+    def restore(self, name, *, offline=False, registry_path=None, panel_root=None):
         if not offline:
             raise ValueError('offline_restore_required')
         with exclusive_file(self.directory / '.maintenance.lock'):
@@ -178,12 +226,17 @@ class Backups:
             root = self.store.root
             with tempfile.TemporaryDirectory(prefix='.restore-', dir=root.parent) as temporary:
                 temporary = Path(temporary)
+                inherit_private_acl(root, temporary)
                 staged = temporary / 'staged'
                 staged.mkdir()
                 # Materialize the selected generation BEFORE making the rollback
                 # backup, which can rotate the selected older archive away.
-                self.verify(self.directory / name, staged)
-                rollback_backup = self._create()
+                selected_manifest = self.verify(self.directory / name, staged)
+                registry = Path(registry_path) if registry_path else None
+                if registry and registry.resolve() != (root.parent / 'accounts.json').resolve():
+                    raise ValueError('invalid_registry_restore_path')
+                original_registry = registry.read_bytes() if registry and registry.exists() else None
+                rollback_backup = self._create(live_assets=selected_manifest.get('live_assets', False), panel_root=panel_root)
                 old = temporary / 'old'
                 marker = root.parent / ('.' + root.name + '-restore.json')
                 atomic_json(marker, {'version': 1, 'root': str(root), 'old': str(old),
@@ -192,16 +245,29 @@ class Backups:
                 try:
                     os.replace(staged, root)
                     with closing(sqlite3.connect(root / 'workbench.sqlite3')) as db:
-                        db.execute("UPDATE tasks SET state='needs_review',retryable=0,reason='restored_requires_readback' WHERE state='running'")
+                        db.execute("UPDATE tasks SET state='needs_review',retryable=0,reason='restored_requires_readback' WHERE state IN ('running','queued','waiting')")
                         db.execute("UPDATE attempts SET state='needs_review' WHERE state='running'")
                         db.commit()
                         if db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok' or db.execute('PRAGMA foreign_key_check').fetchall():
                             raise ValueError('restore_integrity_failed')
+                        if registry:
+                            entries = []
+                            for account, email, created, directory, metadata in db.execute('SELECT id,email,created_at,device_dir,metadata FROM accounts'):
+                                meta = json.loads(metadata)
+                                if not meta.get('archived'):
+                                    entries.append({'id': account, 'apple_id': email, 'name': meta.get('name', ''),
+                                                    'dir': directory, 'created_at': dt.datetime.fromtimestamp(created, dt.timezone.utc).isoformat()})
+                            atomic_json(registry, {'accounts': entries})
                     # Cached OTPs are deliberately absent from the business schema.
                 except BaseException:
                     if root.exists():
                         os.replace(root, temporary / 'failed')
                     os.replace(old, root)
+                    if registry:
+                        if original_registry is None:
+                            registry.unlink(missing_ok=True)
+                        else:
+                            atomic_json(registry, json.loads(original_registry))
                     marker.unlink()
                     raise
                 marker.unlink()

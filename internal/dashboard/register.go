@@ -876,7 +876,7 @@ func (s *Server) importRegistration(id string) {
 	}
 	name := "Apple " + id[len(id)-6:]
 	entries = append(entries, &registryEntry{ID: id, Name: name, AppleID: input.Email, Dir: folder, CreatedAt: meta.StartedAt.Format(time.RFC3339)})
-	if saveRegistry(s.config.Dir, entries) != nil {
+	if s.saveAccountRegistry(entries) != nil {
 		return
 	}
 	s.accounts = append(s.accounts, &Account{ID: id, Name: name, AppleID: input.Email, Dir: folder, CreatedAt: meta.StartedAt.Format(time.RFC3339), message: "产线已完成；网页会话每 10 分钟验证，设备受信任状态尚未证实"})

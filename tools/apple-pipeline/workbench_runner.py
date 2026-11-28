@@ -136,7 +136,7 @@ def main():
     try:
         if request.get('allowPurchase') is not True:
             raise ResourceError('purchase_disabled')
-        with exclusive_file(store.root / '.runner.lock'):
+        with exclusive_file(store.root.parent / ('.' + store.root.name + '-runner.lock')):
             run_create(store, task, request['seed'], args.panel_root, request['bridge'])
     except Exception as error:
         reason = str(error)

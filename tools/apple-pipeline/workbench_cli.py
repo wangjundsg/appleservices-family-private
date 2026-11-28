@@ -51,6 +51,13 @@ def public_profile(profile):
 
 def dispatch(store, request):
     operation = request['operation']
+    if operation in ('registry_read', 'registry_write', 'registry_migrate'):
+        from workbench_registry import read_registry, write_registry, migrate_registry
+        if operation == 'registry_read':
+            return read_registry(store)
+        if operation == 'registry_write':
+            return write_registry(store, request['accounts'])
+        return migrate_registry(store, request['accounts'], request.get('panelRoot'))
     if operation == 'initialize':
         if store.profile() is None:
             store.save_profile(validate_profile(request['profile']))
@@ -97,11 +104,14 @@ def dispatch(store, request):
     if operation == 'recover':
         from workbench_backup import exclusive_file
         try:
-            with exclusive_file(store.root / '.runner.lock'):
+            with exclusive_file(store.root.parent / ('.' + store.root.name + '-runner.lock')):
                 store.recover_interrupted()
         except OSError:
             return {'busy': True}
         return {'busy': False}
+    if operation in ('backup_status', 'backup'):
+        from workbench_maintenance import backup_status, create_backup
+        return backup_status(store) if operation == 'backup_status' else create_backup(store, request.get('panelRoot'))
     if operation == 'progress':
         store.progress(request['id'], request['attempt'], request['stage'], request.get('reason', ''))
         return {'ok': True}

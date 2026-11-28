@@ -1,8 +1,10 @@
 package dashboard
 
 import (
+	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -24,7 +26,61 @@ func workbenchTestServer(t *testing.T) *Server {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { s.listener.Close() })
+	for _, key := range []string{"SMS_API_KEY_HERO", "HERO_API_KEY", "YESCAPTCHA_API_KEY", "YESCAPTCHA_KEY"} {
+		t.Setenv(key, "")
+	}
+	credential := filepath.Join(s.config.Dir, "fixture.dpapi")
+	if err := os.WriteFile(credential, []byte("synthetic credential"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(s.config.Dir, "fixture-registration.json")
+	t.Setenv("APPLESERVICES_REGISTER_CONFIG", config)
+	if err := writeRegisterJSON(config, map[string]any{"resources": map[string]string{"credentialFile": credential}}); err != nil {
+		t.Fatal(err)
+	}
 	return s
+}
+
+func TestWorkbenchMigratesRegistryAfterBackupAndIgnoresLegacyWrites(t *testing.T) {
+	s := workbenchTestServer(t)
+	dir := filepath.Join(s.config.Dir, "accounts", "fixture")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeRegisterJSON(filepath.Join(dir, "device.json"), map[string]string{"identity": "synthetic"}); err != nil {
+		t.Fatal(err)
+	}
+	s.accounts = []*Account{{ID: "fixture", AppleID: "fixture@example.test", Dir: dir}}
+	if w := workbenchRequest(t, s, "GET", "accounts", ""); w.Code != 200 {
+		t.Fatalf("status %d", w.Code)
+	}
+	active, entries, err := s.workbenchRegistry(context.Background())
+	if err != nil || !active || len(entries) != 1 {
+		t.Fatalf("registry active=%v entries=%d error=%v", active, len(entries), err)
+	}
+	if err := saveRegistry(s.config.Dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := s.loadAccountRegistry()
+	if err != nil || len(loaded) != 1 || loaded[0].ID != "fixture" {
+		t.Fatal("legacy file replaced authoritative registry")
+	}
+	if err := s.saveAccountRegistry([]*registryEntry{}); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = s.loadAccountRegistry()
+	if err != nil || len(loaded) != 0 {
+		t.Fatal("archive not persisted")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "device.json")); err != nil {
+		t.Fatal("device identity lost")
+	}
+	var status struct {
+		Backups []any `json:"backups"`
+	}
+	if err := s.workbenchCall(context.Background(), map[string]any{"operation": "backup_status"}, &status); err != nil || len(status.Backups) != 1 {
+		t.Fatal("pre-migration backup missing")
+	}
 }
 
 func workbenchRequest(t *testing.T, s *Server, method, path, body string) *httptest.ResponseRecorder {

@@ -129,6 +129,9 @@ type credentials struct {
 }
 
 func New(config Config) (*Server, error) {
+	if _, err := os.Stat(filepath.Join(config.Dir, ".workbench-restore.json")); err == nil {
+		return nil, errors.New("interrupted_restore_requires_recovery")
+	}
 	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", intString(config.Port)))
 	if err != nil {
 		return nil, errors.New("面板端口已被使用，请打开已运行的面板")
@@ -140,7 +143,7 @@ func New(config Config) (*Server, error) {
 	}
 	s := &Server{config: config, listener: listener, token: hex.EncodeToString(key)}
 	s.provisionMacPush = s.runMacPushProvisioner
-	if entries, err := loadRegistry(config.Dir, config.Dir); err != nil {
+	if entries, err := s.loadAccountRegistry(); err != nil {
 		// Surfaced rather than swallowed: an unreadable registry previously
 		// made the panel look like it had no accounts at all.
 		s.registryNote = err.Error()
@@ -252,7 +255,7 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 	}
 	entry := &registryEntry{ID: id, Name: strings.SplitN(creds.AppleID, "@", 2)[0], AppleID: strings.TrimSpace(creds.AppleID), Dir: dir}
 	entries = append(entries, entry)
-	if err := saveRegistry(s.config.Dir, entries); err != nil {
+	if err := s.saveAccountRegistry(entries); err != nil {
 		s.accountsMu.Unlock()
 		return control.Result{Message: "无法保存账号列表"}, ""
 	}
@@ -283,7 +286,7 @@ func (s *Server) removeAccount(ctx context.Context, id string) control.Result {
 	if err := s.stopIn(ctx, target.Dir); err != nil {
 		return control.Result{Message: "请先停止该账号的后台"}
 	}
-	if err := saveRegistry(s.config.Dir, remaining); err != nil {
+	if err := s.saveAccountRegistry(remaining); err != nil {
 		return control.Result{Message: "无法保存账号列表"}
 	}
 	s.accountsMu.Lock()

@@ -19,6 +19,14 @@ KINDS = ('create', 'activate', 'verify', 'family', 'proxy_check')
 CURRENCY_SCALE = {'USD': 1000000, 'VND': 1}
 
 
+def journal_mode():
+    # https://sqlite.org/wal.html#walreset: the bundled Windows runtime can
+    # predate the WAL-reset fix. Rollback journals retain SQLite write locking.
+    v = sqlite3.sqlite_version_info
+    patched = v >= (3, 51, 3) or (3, 50, 7) <= v < (3, 51, 0) or (3, 44, 6) <= v < (3, 45, 0)
+    return 'WAL' if patched else 'DELETE'
+
+
 def encode(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
@@ -30,6 +38,7 @@ def identifier(prefix):
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS configuration (
  version INTEGER PRIMARY KEY AUTOINCREMENT, profile TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS maintenance (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS accounts (
  id TEXT PRIMARY KEY, email TEXT NOT NULL COLLATE NOCASE UNIQUE, password TEXT NOT NULL,
  region TEXT NOT NULL, created_at REAL NOT NULL, device_dir TEXT NOT NULL UNIQUE,
@@ -110,7 +119,7 @@ class Store:
         db.row_factory = sqlite3.Row
         try:
             db.execute('PRAGMA foreign_keys=ON')
-            db.execute('PRAGMA journal_mode=WAL')
+            db.execute('PRAGMA journal_mode=' + journal_mode())
             db.execute('PRAGMA synchronous=FULL')
             yield db
         finally:
@@ -326,7 +335,7 @@ class Store:
 
     def accounts(self):
         with self.connection() as db:
-            return [{**dict(row), 'metadata': json.loads(row['metadata'])} for row in db.execute('SELECT * FROM accounts ORDER BY created_at,id')]
+            return [{**dict(row), 'metadata': json.loads(row['metadata'])} for row in db.execute("SELECT * FROM accounts WHERE COALESCE(json_extract(metadata,'$.archived'),0)=0 ORDER BY created_at,id")]
 
     def bind_task(self, task, executor_id=None, account_id=None):
         with self.transaction() as db:
@@ -420,6 +429,13 @@ class Store:
         with self.transaction() as db:
             cursor = db.execute('INSERT INTO configuration(profile,created_at) VALUES(?,?)', (encode(profile), time.time()))
             return cursor.lastrowid
+
+    def maintenance(self, name, value=None):
+        with self.transaction() as db:
+            if value is not None:
+                db.execute('INSERT INTO maintenance VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value', (name, encode(value)))
+            row = db.execute('SELECT value FROM maintenance WHERE name=?', (name,)).fetchone()
+            return json.loads(row['value']) if row else None
 
     def profile(self):
         with self.connection() as db:
