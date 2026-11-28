@@ -1,0 +1,113 @@
+import concurrent.futures
+import json
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from workbench_store import Store
+
+
+class StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.store = Store(Path(self.temp.name) / 'data')
+
+    def batch(self, key='request-1', count=2, snapshot=None):
+        return self.store.create_batch(key, 'create', count, snapshot or {'browser': 'local', 'countries': ['PT', 'US']})
+
+    def test_idempotent_request_conflict_and_snapshot(self):
+        batch = self.batch()
+        self.assertEqual(batch, self.batch())
+        with self.assertRaisesRegex(ValueError, 'idempotency_conflict'):
+            self.batch(count=3)
+        self.store.save_profile({'countries': ['US']})
+        self.assertEqual(['PT', 'US'], self.store.batches()[0]['snapshot']['countries'])
+        self.assertEqual(2, len(self.store.batches()[0]['tasks']))
+
+    def test_concurrent_claims_are_serial(self):
+        self.batch(count=10)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            claimed = list(pool.map(lambda _: self.store.claim(), range(8)))
+        self.assertEqual(1, sum(row is not None for row in claimed))
+        claimed = next(row for row in claimed if row)
+        self.store.finish(claimed['id'], claimed['attempt_id'], 'succeeded')
+        self.assertIsNotNone(self.store.claim())
+
+    def test_attempt_identity_and_retry_keep_task(self):
+        self.batch(count=1)
+        first = self.store.claim()
+        self.store.finish(first['id'], first['attempt_id'], 'failed', reason='page_load_failed', retryable=True)
+        self.store.retry(first['id'])
+        second = self.store.claim()
+        self.assertEqual(first['id'], second['id'])
+        self.assertNotEqual(first['attempt_id'], second['attempt_id'])
+        with self.assertRaisesRegex(ValueError, 'attempt_not_running'):
+            self.store.finish(first['id'], first['attempt_id'], 'succeeded')
+        self.store.finish(second['id'], second['attempt_id'], 'succeeded')
+        with self.assertRaisesRegex(ValueError, 'task_not_retryable'):
+            self.store.retry(second['id'])
+
+    def test_stop_only_queued_and_counts_match(self):
+        batch = self.batch()
+        first = self.store.claim()
+        self.store.stop(batch)
+        self.store.finish(first['id'], first['attempt_id'], 'succeeded')
+        result = self.store.batches()[0]
+        self.assertEqual(1, result['counts']['succeeded'])
+        self.assertEqual(1, result['counts']['stopped'])
+        self.assertEqual(2, sum(result['counts'].values()))
+        self.assertIsNone(self.store.claim())
+
+    def test_restart_requires_readback(self):
+        self.batch()
+        task = self.store.claim()
+        self.store.recover_interrupted()
+        self.assertEqual('needs_review', self.store.batches()[0]['tasks'][0]['state'])
+        with self.assertRaisesRegex(ValueError, 'task_not_retryable'):
+            self.store.retry(task['id'])
+
+    def test_unknown_order_prevents_another_purchase(self):
+        self.batch()
+        task = self.store.claim()
+        intent = self.store.order_intent(task['id'], 'otpgmail', 'mail', 'original-intent', 'VND')
+        self.assertEqual(intent, self.store.order_intent(task['id'], 'otpgmail', 'mail', 'original-intent', 'VND'))
+        with self.assertRaisesRegex(ValueError, 'existing_order_requires_readback'):
+            self.store.order_intent(task['id'], 'otpgmail', 'mail', 'another-intent', 'VND')
+        self.store.finish(task['id'], task['attempt_id'], 'failed', retryable=True)
+        with self.assertRaisesRegex(ValueError, 'order_readback_required'):
+            self.store.retry(task['id'])
+
+    def test_provider_order_cannot_belong_to_two_tasks(self):
+        self.batch()
+        first = self.store.claim()
+        self.store.order_intent(first['id'], 'hero', 'phone', 'first', 'USD')
+        self.store.bind_order('first', 'provider-order', 'ready', 10, {'phone': 'synthetic'})
+        self.store.finish(first['id'], first['attempt_id'], 'succeeded')
+        second = self.store.claim()
+        self.store.order_intent(second['id'], 'hero', 'phone', 'second', 'USD')
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.bind_order('second', 'provider-order', 'ready', 10, {})
+        self.assertTrue(self.store.integrity())
+
+    def test_family_groups_and_remainder_are_persistent(self):
+        accounts = [f'account-{n}' for n in range(8)]
+        with self.store.transaction() as db:
+            for n, account in enumerate(accounts):
+                db.execute('INSERT INTO accounts(id,email,password,region,created_at,device_dir) VALUES(?,?,?,?,?,?)',
+                           (account, f'fixture{n}@example.test', 'synthetic', 'US', 1, f'assets/{account}'))
+        self.store.create_batch('family-key', 'family', 8, {}, accounts)
+        result = self.store.batches()[0]
+        self.assertEqual(6, result['counts']['queued'])
+        self.assertEqual(2, result['counts']['waiting'])
+        with self.store.connection() as db:
+            self.assertEqual(2, db.execute("SELECT count(*) FROM family_members WHERE role='organizer'").fetchone()[0])
+            self.assertEqual(8, db.execute('SELECT count(*) FROM family_members').fetchone()[0])
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.store.create_batch('duplicate-family-key', 'family', 8, {}, accounts)
+        self.assertEqual(1, len(self.store.batches()))
+
+
+if __name__ == '__main__':
+    unittest.main()
