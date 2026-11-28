@@ -29,10 +29,26 @@ func (s *Server) loadAccountRegistry() ([]*registryEntry, error) {
 	if err != nil || active {
 		return entries, err
 	}
+	if _, err := os.Stat(registryPath(s.config.Dir)); os.IsNotExist(err) {
+		_, sessionErr := os.Stat(filepath.Join(s.config.Dir, "session.json"))
+		_, deviceErr := os.Stat(filepath.Join(s.config.Dir, "device.json"))
+		if sessionErr == nil || deviceErr == nil {
+			// Adopt an old single-account directory in place. Its session and
+			// identity must not be moved before the complete migration backup.
+			name, appleID := legacyIdentity(s.config.Dir)
+			if name == "" {
+				name = "primary"
+			}
+			return []*registryEntry{{ID: "01-primary", Name: name, AppleID: appleID, Dir: s.config.Dir}}, nil
+		}
+	}
 	return loadRegistry(s.config.Dir, s.config.Dir)
 }
 
 func (s *Server) saveAccountRegistry(entries []*registryEntry) error {
+	if s.registryNote != "" {
+		return errors.New("registry_unavailable_requires_review")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	active, _, err := s.workbenchRegistry(ctx)

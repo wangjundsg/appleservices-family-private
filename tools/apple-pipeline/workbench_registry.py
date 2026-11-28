@@ -13,7 +13,7 @@ def read_registry(store):
         for row in store.accounts():
             entries.append({'id': row['id'], 'apple_id': row['email'], 'dir': row['device_dir'],
                             'name': row['metadata'].get('name', ''),
-                            'created_at': dt.datetime.fromtimestamp(row['created_at'], dt.timezone.utc).isoformat()})
+                            'created_at': dt.datetime.fromtimestamp(row['created_at'], dt.timezone.utc).isoformat() if row['created_at'] else ''})
     return {'active': active, 'accounts': entries}
 
 
@@ -32,7 +32,7 @@ def write_registry(store, entries):
                 metadata = {**json.loads(old['metadata']), 'name': row.get('name', ''), 'archived': False}
                 db.execute('UPDATE accounts SET metadata=? WHERE id=?', (encode(metadata), row['id']))
             else:
-                created = dt.datetime.fromisoformat(row['created_at'].replace('Z', '+00:00')).timestamp() if row.get('created_at') else time.time()
+                created = dt.datetime.fromisoformat(row['created_at'].replace('Z', '+00:00')).timestamp() if row.get('created_at') else 0
                 db.execute('INSERT INTO accounts VALUES(?,?,?,?,?,?,?)',
                            (row['id'], row['apple_id'], '', '', created, row['dir'], encode({'name': row.get('name', '')})))
         for row in db.execute('SELECT id,metadata FROM accounts').fetchall():

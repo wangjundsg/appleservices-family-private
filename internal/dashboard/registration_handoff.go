@@ -116,6 +116,8 @@ func (s *Server) serveRegistrationHandoff(w http.ResponseWriter, r *http.Request
 			value["activated"] = acceptedCheckpointReady(account.Dir, account.AppleID)
 			value["waiting_sms"] = status.Running && status.State == "awaiting_sms"
 			value["online"] = status.Running && status.Authenticated
+			value["installation_visible"] = status.InstallationVisible
+			value["device_count"] = status.DeviceCount
 			value["running"] = status.Running
 			value["failed"] = !status.Running && status.State == "failed"
 			// Existing worker diagnostics stay private; only recognize the fixed rate-limit marker.

@@ -31,7 +31,11 @@ func (s *Server) executeWorkbenchActivation(ctx context.Context, task workbenchT
 	}
 	status := s.accountStatus(account)
 	if status.Running && status.Authenticated && acceptedCheckpointReady(account.Dir, account.AppleID) {
-		s.finishWorkbench(ctx, task, "succeeded", "verify", "online_confirmed", false)
+		if status.InstallationVisible {
+			s.finishWorkbench(ctx, task, "succeeded", "verify", "online_confirmed", false)
+		} else {
+			s.finishWorkbench(ctx, task, "needs_review", "device", "device_registration_unconfirmed", false)
+		}
 		return
 	}
 	password := s.workbenchPassword(ctx, task.Account)
@@ -65,7 +69,11 @@ func (s *Server) executeWorkbenchActivation(ctx context.Context, task workbenchT
 		case <-ctx.Done():
 			return
 		case <-deadline.C:
-			s.finishWorkbench(ctx, task, "needs_review", "activate", "activation_confirmation_timeout", false)
+			if status.Authenticated && acceptedCheckpointReady(account.Dir, account.AppleID) && !status.InstallationVisible {
+				s.finishWorkbench(ctx, task, "needs_review", "device", "device_registration_unconfirmed", false)
+			} else {
+				s.finishWorkbench(ctx, task, "needs_review", "activate", "activation_confirmation_timeout", false)
+			}
 			return
 		case <-ticker.C:
 			status = s.accountStatus(account)
@@ -74,7 +82,7 @@ func (s *Server) executeWorkbenchActivation(ctx context.Context, task workbenchT
 				stage = "verification_required"
 			}
 			_ = s.workbenchCall(ctx, map[string]any{"operation": "progress", "id": task.ID, "attempt": task.Attempt, "stage": stage}, nil)
-			if status.Running && status.Authenticated && acceptedCheckpointReady(account.Dir, account.AppleID) {
+			if status.Running && status.Authenticated && status.InstallationVisible && acceptedCheckpointReady(account.Dir, account.AppleID) {
 				s.finishWorkbench(ctx, task, "succeeded", "verify", "online_confirmed", false)
 				return
 			}

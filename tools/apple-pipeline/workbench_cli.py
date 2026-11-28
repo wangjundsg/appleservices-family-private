@@ -50,6 +50,7 @@ def public_profile(profile):
         'proxy': profile.get('proxy') or {},
         'resources': {'credentialFile': resources.get('credentialFile', ''),
                       'heroConfigured': bool(resources.get('heroKey')),
+                      'captchaConfigured': bool(resources.get('captchaKey')),
                       'otpgmailConfigured': bool(resources.get('otpGmailKey') or resources.get('credentialFile'))}}
 
 
@@ -77,6 +78,10 @@ def dispatch(store, request):
         return migrate_registry(store, request['accounts'], request.get('panelRoot'))
     if operation == 'initialize':
         if store.profile() is None:
+            from pipeline import resolve_captcha
+            resources = request['profile'].setdefault('resources', {})
+            _, key = resolve_captcha({'captcha_solver': 'yes', 'yescaptcha_key': resources.get('captchaKey')})
+            resources['captchaKey'] = key
             store.save_profile(validate_profile(request['profile']))
         return public_profile(store.profile())
     if operation == 'profile':
@@ -87,7 +92,7 @@ def dispatch(store, request):
         profile.pop('version', None)
         # Empty password fields mean retain the saved key, not erase it.
         resources = {**prior.get('resources', {}), **profile.get('resources', {})}
-        for key in ('heroKey', 'otpGmailKey'):
+        for key in ('heroKey', 'otpGmailKey', 'captchaKey'):
             if not resources.get(key) and prior.get('resources', {}).get(key):
                 resources[key] = prior['resources'][key]
         profile['resources'] = resources
@@ -106,6 +111,8 @@ def dispatch(store, request):
             raise ValueError('profile_required')
         if request['kind'] == 'create' and not profile['phoneCountries']:
             raise ValueError('phone_countries_required')
+        if request['kind'] == 'create' and not profile.get('resources', {}).get('captchaKey'):
+            raise ValueError('captcha_profile_required')
         if 'proxyNodeId' in request:
             if request['kind'] != 'proxy_check':
                 raise ValueError('proxy_override_only_check')
@@ -154,6 +161,8 @@ def dispatch(store, request):
         return {'ok': True}
     if operation == 'accounts':
         return store.accounts()
+    if operation == 'account_details':
+        return store.account_details(request['id'])
     if operation == 'families':
         return store.families()
     if operation == 'family_task':

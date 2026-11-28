@@ -256,7 +256,7 @@ class Backups:
                                 meta = json.loads(metadata)
                                 if not meta.get('archived'):
                                     entries.append({'id': account, 'apple_id': email, 'name': meta.get('name', ''),
-                                                    'dir': directory, 'created_at': dt.datetime.fromtimestamp(created, dt.timezone.utc).isoformat()})
+                                                    'dir': directory, 'created_at': dt.datetime.fromtimestamp(created, dt.timezone.utc).isoformat() if created else ''})
                             atomic_json(registry, {'accounts': entries})
                     # Cached OTPs are deliberately absent from the business schema.
                 except BaseException:

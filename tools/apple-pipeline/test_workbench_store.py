@@ -123,6 +123,32 @@ class StoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'account_region_conflict'):
             self.store.account('fixture', 'fixture@example.test', '', 'US', 'device-fixture')
 
+    def test_linked_activation_reconciles_only_its_original_account_task(self):
+        self.store.account('fixture', 'fixture@example.test', 'synthetic', 'US', 'device-fixture')
+        self.batch(count=1)
+        original = self.store.claim()
+        self.store.bind_task(original['id'], account_id='fixture')
+        self.store.finish(original['id'], original['attempt_id'], 'needs_review', reason='panel_activation_nac_failed')
+        self.store.create_batch('activation-recovery', 'activate', 1, {}, ['fixture'])
+        recovery = self.store.claim()
+        self.assertEqual(original['id'], recovery['retry_of'])
+        self.store.finish(recovery['id'], recovery['attempt_id'], 'succeeded', 'verify', 'online_confirmed')
+        self.assertTrue(all(b['counts']['succeeded'] == 1 for b in self.store.batches()))
+        self.assertEqual([], self.store.orders(recovery['id']))
+
+    def test_details_do_not_expose_provider_receipts(self):
+        self.store.account('fixture', 'fixture@example.test', 'synthetic', 'US', 'device-fixture')
+        self.store.create_batch('verify-fixture', 'verify', 1, {}, ['fixture'])
+        task = self.store.claim()
+        self.store.order_intent(task['id'], 'otpgmail', 'mail', 'synthetic-order-key', 'VND')
+        self.store.record_order('synthetic-order-key', 'ready', {'token':'must-stay-private','otp':'123456'}, 'synthetic-order', 1234)
+        self.store.finish(task['id'], task['attempt_id'], 'succeeded', 'verify', 'online_confirmed')
+        detail = self.store.account_details('fixture')
+        self.assertEqual(1234, detail['orders'][0]['amount_minor'])
+        self.assertNotIn('must-stay-private', json.dumps(detail))
+        self.assertNotIn('123456', json.dumps(detail))
+        self.assertEqual('online_confirmed', self.store.accounts()[0]['metadata']['lastVerification']['reason'])
+
     def test_family_groups_and_remainder_are_persistent(self):
         accounts = [f'account-{n}' for n in range(8)]
         with self.store.transaction() as db:

@@ -72,6 +72,9 @@ func (s *Server) initializeWorkbench(ctx context.Context) error {
 }
 
 func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
+	if s.registryNote != "" {
+		return errors.New("registry_unavailable_requires_review")
+	}
 	s.accountsMu.Lock()
 	accounts := append([]*Account(nil), s.accounts...)
 	s.accountsMu.Unlock()
@@ -82,12 +85,21 @@ func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
 		}
 		metadata := map[string]any{"name": account.Name}
 		password, region := "", ""
+		var device struct{ SerialNumber string }
+		if readRegisterJSON(filepath.Join(account.Dir, "device.json"), &device) == nil && device.SerialNumber != "" {
+			metadata["deviceName"] = "设备 " + device.SerialNumber
+		}
 		var origin struct {
 			JobID string `json:"job_id"`
 		}
 		folder := account.Dir
 		if readRegisterJSON(filepath.Join(account.Dir, "registration-origin.json"), &origin) == nil && registerIDPattern.MatchString(origin.JobID) {
 			folder = s.registerFolder(origin.JobID)
+			if relative, err := filepath.Rel(filepath.Join(s.workbenchRoot(), "assets", "accounts"), account.Dir); err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(filepath.Separator)) && !filepath.IsAbs(relative) {
+				// A restored account reads its captured receipt, never a newer
+				// leftover job directory from the state being rolled back.
+				folder = filepath.Join(s.workbenchRoot(), "assets", "executors", origin.JobID)
+			}
 			metadata["registrationTask"] = origin.JobID
 		}
 		var input struct {
@@ -132,6 +144,16 @@ func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
 				password = credentials.Password
 			}
 		}
+		if region == "" {
+			var family registrationFamilyReady
+			if readRegisterJSON(filepath.Join(account.Dir, "family-ready.json"), &family) == nil && family.Account == account.ID && (family.Region == "US" || family.Region == "CN") {
+				region = family.Region
+			} else if plans, _ := readStorageCache(account, planCacheFile); plans != nil && plans.Plans != nil {
+				if value := plans.Plans.Region; len(value) == 2 {
+					region = strings.ToUpper(value)
+				}
+			}
+		}
 		created, _ := time.Parse(time.RFC3339, account.CreatedAt)
 		row := map[string]any{"id": account.ID, "email": account.AppleID, "password": password, "region": region, "device_dir": account.Dir, "metadata": metadata}
 		if !created.IsZero() {
@@ -162,7 +184,7 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Profile map[string]any `json:"profile"`
 		}
-		if !readJSON(w, r, &body) {
+		if !readJSONLimit(w, r, &body, 256<<10) {
 			return
 		}
 		registration, _ := body.Profile["registration"].(map[string]any)
@@ -182,6 +204,13 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 		request = map[string]any{"operation": "batches"}
 	case path == "families" && r.Method == "GET":
 		request = map[string]any{"operation": "families"}
+	case path == "account" && r.Method == "GET":
+		id := r.URL.Query().Get("id")
+		if id == "" || s.lookup(id) == nil {
+			workbenchError(w, errors.New("account_not_found"))
+			return
+		}
+		request = map[string]any{"operation": "account_details", "id": id}
 	case path == "backups" && r.Method == "GET":
 		request = map[string]any{"operation": "backup_status"}
 	case path == "backups" && r.Method == "POST":
@@ -195,6 +224,10 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 		}
 		request = map[string]any{"operation": "backup", "panelRoot": s.registerRoot()}
 	case path == "batches" && r.Method == "POST":
+		if s.registryNote != "" {
+			workbenchError(w, errors.New("registry_unavailable_requires_review"))
+			return
+		}
 		var body struct {
 			RequestKey  string   `json:"requestKey"`
 			Kind        string   `json:"kind"`
@@ -306,6 +339,9 @@ func (s *Server) maintainWorkbench(ctx context.Context) {
 		if _, err := os.Stat(filepath.Join(s.workbenchRoot(), "workbench.sqlite3")); err != nil {
 			continue
 		}
+		if s.registryNote != "" {
+			continue
+		}
 		if unlock == nil {
 			var err error
 			unlock, err = lockWorkbenchScheduler(filepath.Join(s.config.Dir, ".workbench-scheduler.lock"))
@@ -373,13 +409,14 @@ func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
 			s.finishWorkbench(ctx, task, "failed", "verify", "account_not_found", false)
 			return
 		}
-		var live control.View
-		if err := s.callFor(ctx, account.Dir, "/view", nil, &live); err != nil {
+		var live control.Result
+		if err := s.callFor(ctx, account.Dir, "/action", control.Action{Action: "storage-info"}, &live); err != nil {
 			s.finishWorkbench(ctx, task, "needs_review", "verify", "worker_unavailable", false)
 			return
 		}
 		status := s.accountStatus(account)
-		if status.Running && status.Authenticated && acceptedCheckpointReady(account.Dir, account.AppleID) {
+		cacheSafeActionResult(account, &live)
+		if live.OK && live.Storage != nil && status.Running && status.Authenticated && acceptedCheckpointReady(account.Dir, account.AppleID) {
 			s.finishWorkbench(ctx, task, "succeeded", "verify", "online_confirmed", false)
 		} else {
 			s.finishWorkbench(ctx, task, "needs_review", "verify", "online_not_confirmed", false)
@@ -410,6 +447,10 @@ func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
 	}
 	if _, err := os.Stat(filepath.Join(s.config.RepoRoot, ".tools", "js", "node_modules", "playwright-core")); err != nil {
 		s.finishWorkbench(ctx, task, "failed", "preflight", "browser_runtime_unavailable", true)
+		return
+	}
+	if !workbenchChromeAvailable() {
+		s.finishWorkbench(ctx, task, "failed", "preflight", "chrome_unavailable", true)
 		return
 	}
 	identity, err := newRegistrationIdentity(time.Now())
@@ -481,6 +522,20 @@ func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
 			}
 		}
 	}
+}
+
+func workbenchChromeAvailable() bool {
+	for _, env := range []string{"PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"} {
+		if root := os.Getenv(env); root != "" {
+			if info, err := os.Stat(filepath.Join(root, "Google", "Chrome", "Application", "chrome.exe")); err == nil && info.Mode().IsRegular() {
+				return true
+			}
+		}
+	}
+	if info, err := os.Stat("/opt/google/chrome/chrome"); err == nil && info.Mode().IsRegular() {
+		return true
+	}
+	return false
 }
 
 func (s *Server) executeWorkbenchProxyCheck(ctx context.Context, task workbenchTask) {

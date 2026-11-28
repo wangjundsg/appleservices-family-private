@@ -19,12 +19,13 @@ test('workbench six pages use real API contracts, credentials, ordered resources
       else if(req.url==='/api/workbench/batches')result=body?{id:'created-batch'}:[batch];
       else if(req.url==='/api/workbench/profile')result=body?Object.assign(profile,body.profile):profile;
       else if(req.url==='/api/workbench/families')result=[];
+      else if(req.url.startsWith('/api/workbench/account?id='))result={orders:[{provider:'otpgmail',kind:'mail',provider_order_id:'synthetic-order',state:'ready',currency:'VND',amount_minor:1234}],attempts:[]};
       else if(req.url==='/api/workbench/proxies')result={coreAvailable:true,subscriptions:[{id:'subscription-fixture',name:'测试订阅',updated_at:1795881600}],nodes:[{id:'node-'+ 'a'.repeat(64),name:'测试节点',protocol:'trojan',subscription_id:'subscription-fixture',check:{ok:true,exit:'192.0.2.20',at:1795881600}}],leases:[]};
       else if(req.url==='/api/workbench/catalog')result=body.action==='mailboxOffers'?{offers:[{warehouse:2,priceVnd:1234,stock:8}]}:[
         {provider:'hero',service:'wx',id:'117',iso:'PT',name:'葡萄牙',price:.05,currency:'USD',stock:10},
         {provider:'hero',service:'wx',id:'187',iso:'US',name:'美国',price:.02,currency:'USD',stock:30}];
-      else if(req.url.startsWith('/api/action'))result={ok:true,code:'123456',code_kind:'local',hide_at:new Date(Date.now()+800).toISOString()};
-      else if(req.url.startsWith('/api/view'))result={devices:[],storage:null};
+      else if(req.url.startsWith('/api/action'))result=body.action==='storage-subscription'?{ok:true,subscription:{present:true,auto_renew:false}}:{ok:true,code:'123456',code_kind:'local',hide_at:new Date(Date.now()+800).toISOString()};
+      else if(req.url.startsWith('/api/view'))result={devices:[{name:'合成设备',model:'Mac',installation:true}],storage:{total_bytes:50*1024**3,paid_bytes:50*1024**3,used_bytes:1024**3}};
       res.end(JSON.stringify(result));return;
     }
     const file=req.url==='/'?'workbench.html':req.url.slice(1);
@@ -67,6 +68,12 @@ test('workbench six pages use real API contracts, credentials, ordered resources
     assert.ok(calls.some(c=>c.body?.kind==='proxy_check'&&c.body.count===1));
     assert.ok(calls.some(c=>c.body?.profile?.proxy?.nodeId==='node-'+'a'.repeat(64)));
     await page.getByRole('link',{name:'账户管理',exact:true}).click();
+    await page.locator('#accountRows').getByRole('button',{name:'详情',exact:true}).click();
+    await page.locator('#accountDetails').getByText('合成设备 · Mac · 此工作台',{exact:true}).waitFor();
+    assert.ok((await page.locator('#accountDetails').textContent()).includes('synthetic-order · 1234 VND'));
+    await page.getByRole('button',{name:'查询订阅',exact:true}).click();
+    await page.locator('#accountDetails').getByText(/有有效订阅 · 自动续费未开/).waitFor();
+    await page.locator('#accountDialog').getByRole('button',{name:'关闭',exact:true}).click();
     const out=path.resolve(__dirname,'../../.cache/workbench-review');fs.mkdirSync(out,{recursive:true});
     await page.screenshot({path:path.join(out,'desktop.png'),fullPage:true});
     await page.setViewportSize({width:390,height:844});

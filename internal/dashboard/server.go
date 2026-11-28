@@ -1220,11 +1220,15 @@ func (s *Server) stopIn(ctx context.Context, dir string) error {
 	}
 }
 func readJSON(w http.ResponseWriter, r *http.Request, value any) bool {
+	return readJSONLimit(w, r, value, 8192)
+}
+
+func readJSONLimit(w http.ResponseWriter, r *http.Request, value any, limit int64) bool {
 	if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		http.Error(w, "JSON required", 415)
 		return false
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(value) != nil || decoder.Decode(&struct{}{}) != io.EOF {
@@ -1478,6 +1482,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if file == "index.html" || file == "workbench.html" {
 		data = bytes.ReplaceAll(data, []byte("__APP_TOKEN__"), []byte(s.token))
+	}
+	if file == "index.html" {
+		// Keep the existing account/device controls, while all visible task
+		// creation and resource settings use the unified workbench entry.
+		data = bytes.Replace(data, []byte("</head>"), []byte("<style>.registration-card{display:none!important}</style></head>"), 1)
+		data = bytes.Replace(data, []byte("<body>"), []byte("<body><p style=\"padding:12px 24px\"><a href=\"/\">返回 Apple 工作台</a></p>"), 1)
 	}
 	w.Write(data)
 }

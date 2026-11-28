@@ -171,6 +171,10 @@ class Store:
                 db.execute('INSERT INTO tasks(id,batch_id,ordinal,account_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
                            (task, batch, n, account_ids[n] if account_ids else None,
                             'waiting' if kind == 'family' else 'queued', now, now))
+                if kind == 'activate':
+                    sources = db.execute("SELECT t.id FROM tasks t JOIN batches b ON b.id=t.batch_id WHERE t.account_id=? AND b.kind='create' AND t.state='needs_review'", (account_ids[n],)).fetchall()
+                    if len(sources) == 1:
+                        db.execute('UPDATE tasks SET retry_of=? WHERE id=?', (sources[0]['id'], task))
             if kind == 'family':
                 for account, task in zip(account_ids, tasks):
                     region = db.execute('SELECT region FROM accounts WHERE id=?', (account,)).fetchone()[0]
@@ -237,6 +241,18 @@ class Store:
             db.execute('UPDATE tasks SET state=?,stage=?,reason=?,retryable=?,updated_at=? WHERE id=?',
                        (state, stage, reason, int(retryable), now, task))
             self._event(db, task, attempt, state, stage, reason, now)
+            owner = db.execute('SELECT t.account_id,b.kind FROM tasks t JOIN batches b ON b.id=t.batch_id WHERE t.id=?', (task,)).fetchone()
+            if owner['account_id'] and owner['kind'] == 'verify':
+                record = db.execute('SELECT metadata FROM accounts WHERE id=?', (owner['account_id'],)).fetchone()
+                metadata = json.loads(record['metadata'])
+                metadata['lastVerification'] = {'at': now, 'state': state, 'reason': reason}
+                db.execute('UPDATE accounts SET metadata=? WHERE id=?', (encode(metadata), owner['account_id']))
+            if owner['account_id'] and owner['kind'] == 'activate' and state == 'succeeded':
+                source = db.execute('SELECT retry_of FROM tasks WHERE id=?', (task,)).fetchone()['retry_of']
+                if source:
+                    changed = db.execute("UPDATE tasks SET state='succeeded',stage='verify',reason='activation_recovered_by_linked_task',retryable=0,updated_at=? WHERE id=? AND account_id=? AND state='needs_review'", (now, source, owner['account_id'])).rowcount
+                    if changed:
+                        self._event(db, source, None, 'succeeded', 'verify', 'activation_recovered_by_linked_task', now)
 
     def stop(self, batch):
         with self.transaction() as db:
@@ -252,7 +268,7 @@ class Store:
             unresolved = db.execute("SELECT 1 FROM orders WHERE task_id=? AND state IN ('intent','pending','unknown')", (task,)).fetchone()
             if unresolved:
                 raise ValueError('order_readback_required')
-            db.execute("UPDATE tasks SET state='queued',retryable=0,retry_of=id,updated_at=? WHERE id=?", (time.time(), task))
+            db.execute("UPDATE tasks SET state='queued',retryable=0,retry_of=COALESCE(retry_of,id),updated_at=? WHERE id=?", (time.time(), task))
             db.execute('UPDATE batches SET stopped=0 WHERE id=?', (row['batch_id'],))
 
     def recover_interrupted(self):
@@ -335,11 +351,19 @@ class Store:
                            (password or old['password'], region or old['region'], encode({**json.loads(old['metadata']), **(metadata or {})}), account_id))
             else:
                 db.execute('INSERT INTO accounts VALUES(?,?,?,?,?,?,?)',
-                           (account_id, email, password, region, created_at or time.time(), device_dir, encode(metadata or {})))
+                           (account_id, email, password, region, created_at or 0, device_dir, encode(metadata or {})))
 
     def accounts(self):
         with self.connection() as db:
             return [{**dict(row), 'metadata': json.loads(row['metadata'])} for row in db.execute("SELECT * FROM accounts WHERE COALESCE(json_extract(metadata,'$.archived'),0)=0 ORDER BY created_at,id")]
+
+    def account_details(self, account):
+        with self.connection() as db:
+            if not db.execute('SELECT 1 FROM accounts WHERE id=?', (account,)).fetchone():
+                raise ValueError('account_not_found')
+            orders = [dict(row) for row in db.execute('SELECT o.id,o.provider,o.kind,o.provider_order_id,o.state,o.currency,o.amount_minor FROM orders o JOIN tasks t ON t.id=o.task_id WHERE t.account_id=? ORDER BY o.rowid', (account,))]
+            attempts = [dict(row) for row in db.execute('SELECT a.id,a.task_id,a.ordinal,a.state,a.started_at,a.finished_at,b.kind FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN batches b ON b.id=t.batch_id WHERE t.account_id=? ORDER BY a.started_at DESC', (account,))]
+            return {'orders': orders, 'attempts': attempts}
 
     def bind_task(self, task, executor_id=None, account_id=None):
         with self.transaction() as db:
@@ -391,9 +415,18 @@ class Store:
             return result
 
     def family_task(self, task):
-        with self.connection() as db:
+        with self.transaction() as db:
             row = db.execute('SELECT m.*,f.region,(SELECT account_id FROM family_members WHERE family_id=m.family_id AND position=0) AS organizer FROM family_members m JOIN families f ON f.id=m.family_id WHERE task_id=?', (task,)).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            result = dict(row)
+            regions = {r[0] for r in db.execute('SELECT a.region FROM accounts a JOIN family_members m ON m.account_id=a.id WHERE m.family_id=?', (row['family_id'],))}
+            if len(regions) == 1 and '' not in regions and not row['region']:
+                result['region'] = regions.pop()
+                db.execute('UPDATE families SET region=? WHERE id=?', (result['region'], row['family_id']))
+            if len(regions - {''}) > 1:
+                raise ValueError('family_region_mismatch')
+            return result
 
     def begin_operation(self, task, step):
         with self.transaction() as db:
@@ -427,6 +460,13 @@ class Store:
                 if existing['order_id'] != order:
                     raise ValueError('resource_already_bound')
                 return
+            if kind == 'mail' and db.execute('SELECT 1 FROM accounts WHERE email=? COLLATE NOCASE', (value,)).fetchone():
+                raise ValueError('resource_already_registered')
+            if kind == 'phone':
+                for account in db.execute('SELECT metadata FROM accounts'):
+                    bound = str(json.loads(account['metadata']).get('phone', '')).lstrip('+')
+                    if bound and bound == value.lstrip('+'):
+                        raise ValueError('resource_already_registered')
             db.execute('INSERT INTO resource_bindings VALUES(?,?,?)', (kind, value, order))
 
     def save_profile(self, profile):

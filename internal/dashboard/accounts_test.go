@@ -44,8 +44,8 @@ func TestAddingAccountDoesNotOverwriteExistingAccount(t *testing.T) {
 		t.Fatalf("legacy account not adopted as the first account: %d", len(server.accounts))
 	}
 	firstDir := server.accounts[0].Dir
-	if filepath.Clean(firstDir) == filepath.Clean(root) {
-		t.Fatal("legacy state was reused instead of moved into its own directory")
+	if filepath.Clean(firstDir) != filepath.Clean(root) {
+		t.Fatal("legacy identity moved before a verified migration backup")
 	}
 	original, _ := os.ReadFile(filepath.Join(firstDir, "session.json"))
 	if string(original) == "" {

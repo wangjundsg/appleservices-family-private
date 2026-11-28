@@ -101,14 +101,20 @@ def capture_accounts(database, restore_root, panel_root=None):
                 if not re.fullmatch(r'reg-\d{8}-[a-f0-9]{16}', executor):
                     raise ValueError('invalid_executor_asset_id')
                 source = Path(panel_root) / executor
+                restored = Path(restore_root) / 'assets' / 'executors' / executor
+                if restored.exists():
+                    source = restored
                 if source.exists():
                     capture.add(source, 'assets/executors/' + executor, JOB_FILES)
             # Shared deduplication and SMS request counters are evidence, not
             # fresh OTPs. Restore keeps tasks paused for explicit readback.
             for name in ('budgets', 'accounts', 'numbers'):
                 source = Path(panel_root) / name
+                restored = Path(restore_root) / 'assets' / 'executor-guards' / name
+                if restored.exists():
+                    source = restored
                 if source.exists():
-                    capture.add(panel_root, 'assets/executor-guards', set(), (name,))
+                    capture.add(source.parent, 'assets/executor-guards', set(), (name,))
         # Native credential files referenced by configuration are included once.
         for version, encoded in db.execute('SELECT version,profile FROM configuration').fetchall():
             profile = json.loads(encoded)

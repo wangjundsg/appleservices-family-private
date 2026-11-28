@@ -3,6 +3,8 @@ from pathlib import Path
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
+from workbench_cli import dispatch
 
 from workbench_store import Store
 from workbench_runner import run_create, classify
@@ -23,6 +25,20 @@ class RunnerTests(unittest.TestCase):
                      'first': 'Fixture', 'last': 'Account', 'birthday': '1990-01-02', 'captchaKey': 'fixture-captcha'}
         self.bridge = {'url': 'http://127.0.0.1:1234/api/register/' + self.seed['executor'] + '/handoff', 'token': 'fixture-token'}
         self.paid = []
+
+    def test_profile_uses_original_captcha_secret_resolver_without_manual_fallback(self):
+        secret = self.root / 'synthetic-secrets.json'
+        secret.write_text(json.dumps({'yescaptcha_key':'synthetic-legacy-key'}))
+        profile = {**self.profile, 'registration':{**self.profile['registration'], 'browser_mode':'local', 'account_country':'US', 'captcha_solver':'yes', 'egress_mode':'local'},
+                   'backup':{'retention':2,'intervalMinutes':60}}
+        with patch.dict('os.environ', {'YESCAPTCHA_KEY':''}), patch('pipeline._secret_candidates', return_value=[secret]):
+            public = dispatch(self.store, {'operation':'initialize','profile':profile})
+        self.assertTrue(public['resources']['captchaConfigured'])
+        self.assertNotIn('synthetic-legacy-key', json.dumps(public))
+        self.assertEqual('synthetic-legacy-key', self.store.profile()['resources']['captchaKey'])
+        public['resources']['captchaKey'] = ''
+        dispatch(self.store, {'operation':'save_profile','profile':public})
+        self.assertEqual('synthetic-legacy-key', self.store.profile()['resources']['captchaKey'])
 
     def provider(self, _settings, **request):
         action = request['action']
@@ -51,9 +67,19 @@ class RunnerTests(unittest.TestCase):
             self.assertEqual({'role': 'none'}, manifest['family'])
             self.assertFalse(options['allow_purchase'])
             return {'status': 'ready', 'account_created': True, 'handoff_complete': True, 'stage': 'keepalive'}
-        run_create(self.store, self.task, self.seed, self.root / 'panel', self.bridge, call=self.provider, execute=execute)
+        run_create(self.store, self.task, self.seed, self.root / 'panel', self.bridge, call=self.provider, execute=execute, verify=lambda:{'activated':True,'online':True,'installation_visible':True})
         self.assertEqual(['buyMailbox', 'buyPhone'], self.paid)
         self.assertEqual(1, self.store.batches()[0]['counts']['succeeded'])
+
+    def test_online_activation_without_visible_device_is_not_reported_complete(self):
+        run_create(self.store, self.task, self.seed, self.root / 'panel', self.bridge, call=self.provider,
+                   execute=lambda *args, **kwargs:{'status':'ready','account_created':True,'handoff_complete':True},
+                   verify=lambda:{'activated':True,'online':True,'installation_visible':False})
+        row = self.store.batches()[0]['tasks'][0]
+        self.assertEqual('needs_review', row['state'])
+        self.assertEqual('device_registration_unconfirmed', row['reason'])
+        self.assertFalse(row['retryable'])
+        self.assertEqual(['buyMailbox','buyPhone'], self.paid)
 
     def test_safe_retry_reuses_identity_resources_and_original_executor(self):
         def failed(action, executor, input_file, **_):
@@ -75,7 +101,7 @@ class RunnerTests(unittest.TestCase):
             self.assertIn(self.seed['executor'], cfg['panel_bridge']['url'])
             return {'status': 'ready', 'account_created': True, 'handoff_complete': True}
         run_create(self.store, task, seed, self.root / 'panel', {**self.bridge, 'url': self.bridge['url'].replace(self.seed['executor'], seed['executor'])},
-                   call=self.provider, execute=resumed)
+                   call=self.provider, execute=resumed, verify=lambda:{'activated':True,'online':True,'installation_visible':True})
         self.assertEqual(['buyMailbox', 'buyPhone'], self.paid)
 
     def test_unknown_or_registered_receipt_is_never_registration_retry(self):

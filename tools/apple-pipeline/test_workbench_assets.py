@@ -80,6 +80,26 @@ class AssetBackupTests(unittest.TestCase):
         with patch('workbench_maintenance.pid_alive', return_value=True):
             with self.assertRaisesRegex(ValueError, 'stop_account_workers_before_restore'):
                 require_workers_stopped(self.store)
+            self.store.account('fixture', 'fixture@example.test', '', 'US', str(self.device), {'archived': True})
+            self.assertEqual([], self.store.accounts())
+            with self.assertRaisesRegex(ValueError, 'stop_account_workers_before_restore'):
+                require_workers_stopped(self.store)
+
+    def test_backup_after_restore_keeps_captured_executor_receipt(self):
+        executor = 'reg-20261129-' + 'a' * 16
+        self.store.create_batch('fixture-create', 'create', 1, {})
+        task = self.store.claim()
+        self.store.bind_task(task['id'], executor_id=executor, account_id='fixture')
+        jobs = self.root / 'jobs'
+        folder = jobs / executor
+        folder.mkdir(parents=True)
+        (folder / 'result.json').write_text('{"fixture":"original"}')
+        original = self.backups.create(live_assets=True, panel_root=jobs)
+        (folder / 'result.json').write_text('{"fixture":"newer leftover"}')
+        self.backups.restore(original, offline=True, panel_root=jobs)
+        repeated = self.backups.create(live_assets=True, panel_root=jobs)
+        with zipfile.ZipFile(self.backups.directory / repeated) as bundle:
+            self.assertEqual(b'{"fixture":"original"}', bundle.read('assets/executors/' + executor + '/result.json'))
 
     def test_registry_transfer_requires_backup_and_preserves_archived_identity(self):
         expected = [{'id': 'fixture', 'apple_id': 'fixture@example.test', 'dir': str(self.device)}]

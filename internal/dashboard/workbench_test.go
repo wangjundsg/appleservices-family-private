@@ -29,6 +29,7 @@ func workbenchTestServer(t *testing.T) *Server {
 	for _, key := range []string{"SMS_API_KEY_HERO", "HERO_API_KEY", "YESCAPTCHA_API_KEY", "YESCAPTCHA_KEY"} {
 		t.Setenv(key, "")
 	}
+	t.Setenv("YESCAPTCHA_KEY", "synthetic-captcha-key")
 	credential := filepath.Join(s.config.Dir, "fixture.dpapi")
 	if err := os.WriteFile(credential, []byte("synthetic credential"), 0600); err != nil {
 		t.Fatal(err)
@@ -58,6 +59,9 @@ func TestWorkbenchMigratesRegistryAfterBackupAndIgnoresLegacyWrites(t *testing.T
 	if err != nil || !active || len(entries) != 1 {
 		t.Fatalf("registry active=%v entries=%d error=%v", active, len(entries), err)
 	}
+	if entries[0].CreatedAt != "" {
+		t.Fatal("unknown creation date replaced with migration time")
+	}
 	if err := saveRegistry(s.config.Dir, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -80,6 +84,28 @@ func TestWorkbenchMigratesRegistryAfterBackupAndIgnoresLegacyWrites(t *testing.T
 	}
 	if err := s.workbenchCall(context.Background(), map[string]any{"operation": "backup_status"}, &status); err != nil || len(status.Backups) != 1 {
 		t.Fatal("pre-migration backup missing")
+	}
+}
+
+func TestWorkbenchAdoptsLegacyIdentityWithoutMovingBeforeBackup(t *testing.T) {
+	for _, filename := range []string{"session.json", "device.json"} {
+		t.Run(filename, func(t *testing.T) {
+			s := workbenchTestServer(t)
+			path := filepath.Join(s.config.Dir, filename)
+			if err := os.WriteFile(path, []byte(`{}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := s.loadAccountRegistry()
+			if err != nil || len(entries) != 1 || entries[0].Dir != s.config.Dir {
+				t.Fatalf("legacy adoption: %v, %v", entries, err)
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal("legacy identity moved before backup")
+			}
+			if _, err := os.Stat(registryPath(s.config.Dir)); !os.IsNotExist(err) {
+				t.Fatal("legacy registry written before migration")
+			}
+		})
 	}
 }
 
@@ -133,6 +159,19 @@ func TestWorkbenchRejectsPurchaseWithoutServerPermission(t *testing.T) {
 	w = workbenchRequest(t, s, "GET", "batches", "")
 	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != "[]" {
 		t.Fatal("rejected purchase created tasks")
+	}
+}
+
+func TestWorkbenchDoesNotMigrateUnreadableRegistryAsEmpty(t *testing.T) {
+	s := workbenchTestServer(t)
+	s.registryNote = "synthetic unreadable registry"
+	response := workbenchRequest(t, s, "GET", "accounts", "")
+	if response.Code != 409 || !strings.Contains(response.Body.String(), "registry_unavailable_requires_review") {
+		t.Fatal("unreadable registry presented as empty")
+	}
+	active, _, err := s.workbenchRegistry(context.Background())
+	if err != nil || active {
+		t.Fatal("unreadable registry migrated")
 	}
 }
 

@@ -63,7 +63,7 @@ def build_manifest(task, seed, mail, phone, settings, panel_root, bridge, keys):
     }
 
 
-def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, execute=None):
+def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, execute=None, verify=None):
     # Imported only at execution time, preserving module import's no-side-effects contract.
     import pipeline
     panel_root = Path(panel_root).resolve()
@@ -75,7 +75,7 @@ def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, exe
     bridge = {**bridge, 'url': bridge['url'].split('/api/register/')[0] + '/api/register/' + seed['executor'] + '/handoff'}
     profile = task['snapshot']
     registration = profile['registration']
-    if not registration.get('local_browser_proxy') or not seed.get('captchaKey'):
+    if not task.get('runtime_proxy', registration.get('local_browser_proxy')) or not seed.get('captchaKey'):
         raise ResourceError('registration_baseline_not_configured')
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
     manifest_path = folder / 'request.json'
@@ -121,6 +121,18 @@ def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, exe
     pipeline.atomic(folder / 'panel.json', {'startedAt': dt.datetime.now(dt.timezone.utc).isoformat(), 'exitCode': None, 'imported': False})
     execute = execute or pipeline.execute
     result = execute(action, seed['executor'], str(manifest_path) if action == 'run' else None, allow_purchase=False)
+    if result.get('status') == 'ready':
+        # The older pipeline's handoff flag proves online activation, but does
+        # not prove that this installation appears in Apple's device list.
+        observe = verify or (lambda: pipeline.Job(folder, manifest, result).panel_call('observe'))
+        live = observe()
+        confirmed = live.get('activated') and live.get('online') and live.get('installation_visible')
+        result['device_registration_confirmed'] = bool(live.get('installation_visible'))
+        if not confirmed:
+            result.update(status='needs_review', handoff_complete=False,
+                          stage='device' if live.get('activated') and live.get('online') else 'keepalive',
+                          reason='device_registration_unconfirmed' if live.get('activated') and live.get('online') else 'online_not_confirmed')
+        pipeline.atomic(result_path, result)
     state, retryable = classify(result)
     store.finish(task['id'], task['attempt_id'], state, result.get('stage', ''), result.get('reason', ''), retryable)
     pipeline.atomic(folder / 'panel.json', {'startedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
