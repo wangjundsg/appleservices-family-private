@@ -1,0 +1,88 @@
+import json
+from pathlib import Path
+import tempfile
+import time
+import unittest
+
+from workbench_store import Store
+from workbench_runner import run_create, classify
+
+
+class RunnerTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.store = Store(self.root / 'data')
+        self.profile = {'registration': {'local_browser_proxy': 'http://127.0.0.1:12345', 'page_locale': 'en-US'},
+                        'resources': {}, 'mailWarehouses': [2],
+                        'phoneCountries': [{'provider': 'otpgmail', 'service': 'apple', 'id': 'AR', 'iso': 'AR'}]}
+        self.store.create_batch('runner-request', 'create', 1, self.profile)
+        self.task = self.store.claim()
+        self.seed = {'executor': 'reg-20261129-1234567890abcdef', 'password': 'Synthetic1!password',
+                     'first': 'Fixture', 'last': 'Account', 'birthday': '1990-01-02', 'captchaKey': 'fixture-captcha'}
+        self.bridge = {'url': 'http://127.0.0.1:1234/api/register/' + self.seed['executor'] + '/handoff', 'token': 'fixture-token'}
+        self.paid = []
+
+    def provider(self, _settings, **request):
+        action = request['action']
+        if action == 'mailboxOffers': return {'offers': [{'warehouse': 2, 'priceVnd': 900, 'stock': 1}]}
+        if action == 'buyMailbox':
+            self.paid.append(action)
+            return [{'orderId': 'mail-order', 'email': 'fixture@gmail.com', 'domain': 'gmail.com', 'service': 'wx',
+                     'warehouse': 2, 'price': 900, 'status': 'waiting_code', 'otp': []}]
+        if action == 'phoneOffers':
+            return [{'provider': 'otpgmail', 'service': 'apple', 'country': 'AR', 'price': 100, 'currency': 'VND', 'key': 'tier'}]
+        if action == 'buyPhone':
+            self.paid.append(action)
+            return {'id': 'phone-order', 'service': {'code': 'apple'}, 'country': {'iso': 'AR'}, 'phoneNational': '5550100', 'phone': '+545550100',
+                    'priceVnd': 100, 'status': 'waiting', 'codes': [], 'expiresAt': time.time()+600}
+        if action == 'credentials': return {'key': 'fixture-key'}
+        self.fail('unexpected provider action: '+action)
+
+    def test_creation_uses_original_pipeline_and_frozen_baseline(self):
+        def execute(action, executor, input_file, **options):
+            manifest = json.loads(Path(input_file).read_text(encoding='utf-8'))
+            self.assertEqual('run', action)
+            self.assertEqual('US', manifest['account_country'])
+            self.assertEqual('AR', manifest['sms']['phonecc'])
+            self.assertEqual('yes', manifest['captcha_solver'])
+            self.assertEqual('http://127.0.0.1:12345', manifest['local_browser_proxy'])
+            self.assertEqual({'role': 'none'}, manifest['family'])
+            self.assertFalse(options['allow_purchase'])
+            return {'status': 'ready', 'account_created': True, 'handoff_complete': True, 'stage': 'keepalive'}
+        run_create(self.store, self.task, self.seed, self.root / 'panel', self.bridge, call=self.provider, execute=execute)
+        self.assertEqual(['buyMailbox', 'buyPhone'], self.paid)
+        self.assertEqual(1, self.store.batches()[0]['counts']['succeeded'])
+
+    def test_safe_retry_reuses_identity_resources_and_original_executor(self):
+        def failed(action, executor, input_file, **_):
+            folder = Path(input_file).parent
+            (folder / 'input.json').write_text(Path(input_file).read_text(encoding='utf-8'), encoding='utf-8')
+            result = {'status': 'failed', 'registration_started': False, 'reason': 'registration_page_load_failed'}
+            (folder / 'result.json').write_text(json.dumps(result), encoding='utf-8')
+            return result
+        run_create(self.store, self.task, self.seed, self.root / 'panel', self.bridge, call=self.provider, execute=failed)
+        self.store.retry(self.task['id'])
+        task = self.store.claim()
+        seed = {**self.seed, 'executor': 'reg-20261129-fedcba0987654321', 'password': 'Different1!'}
+        def resumed(action, executor, input_file, **_):
+            self.assertEqual('resume', action)
+            self.assertEqual(self.seed['executor'], executor)
+            self.assertIsNone(input_file)
+            cfg = json.loads((self.root / 'panel' / executor / 'input.json').read_text(encoding='utf-8'))
+            self.assertEqual(self.seed['password'], cfg['password'])
+            self.assertIn(self.seed['executor'], cfg['panel_bridge']['url'])
+            return {'status': 'ready', 'account_created': True, 'handoff_complete': True}
+        run_create(self.store, task, seed, self.root / 'panel', {**self.bridge, 'url': self.bridge['url'].replace(self.seed['executor'], seed['executor'])},
+                   call=self.provider, execute=resumed)
+        self.assertEqual(['buyMailbox', 'buyPhone'], self.paid)
+
+    def test_unknown_or_registered_receipt_is_never_registration_retry(self):
+        self.assertEqual(('needs_review', False), classify({'status': 'failed', 'reason': 'registration_execution_failed'}))
+        self.assertEqual(('needs_review', False), classify({'status': 'failed', 'registration_started': False, 'account_created': True}))
+        self.assertEqual(('needs_review', False), classify({'status': 'ready', 'account_created': True}))
+
+
+if __name__ == '__main__':
+    unittest.main()

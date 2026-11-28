@@ -37,6 +37,7 @@ test('Hero uses documented price map and exact quoted price purchase',async()=>{
   }});
   const offers=await adapter.phoneOffers('hero','wx','999');
   assert.deepEqual(offers.map(o=>o.price),[0.02,0.08]);
+  assert.equal(calls[0].options.headers.Authorization,'ApiKey fixture-key');
   await adapter.buyPhone(offers[0],'fixture-intent');
   const query=new URL(calls[1].url).searchParams;
   assert.equal(query.get('fixedPrice'),'true');assert.equal(query.get('maxPrice'),'0.02');
@@ -68,4 +69,24 @@ test('read existing OTPGmail order only makes GET',async()=>{
   }});
   await adapter.readPhone('otpgmail','original-order');
   assert.equal(request.options.method,'GET');assert.match(request.url,/orders\/original-order$/);
+});
+test('OTPGmail SMS bridge reads fresh code and never implicitly asks for next',async()=>{
+  const methods=[];
+  const adapter=new Providers({otpGmailKey:'fixture-key'},{fetchImpl:async(_url,options)=>{
+    methods.push(options.method);return otp({id:'phone-order',status:'received',code:'123456',expiresAt:Date.now()/1000+60,waitingNextCode:false});
+  }});
+  assert.equal(await adapter.smsAction('phone-order','getStatus'),'STATUS_OK:123456');
+  assert.deepEqual(methods,['GET']);
+});
+test('OTPGmail SMS bridge refuses expired code and unsupported next-code write',async()=>{
+  let methods=[];
+  const adapter=new Providers({otpGmailKey:'fixture-key'},{fetchImpl:async(_url,options)=>{
+    methods.push(options.method);return otp({id:'phone-order',status:'received',code:'123456',expiresAt:1});
+  }});
+  await assert.rejects(()=>adapter.smsAction('phone-order','getStatus'),e=>e.code==='phone_order_expired');
+  const unsupported=new Providers({otpGmailKey:'fixture-key'},{fetchImpl:async(_url,options)=>{
+    methods.push(options.method);return otp({id:'phone-order',status:'received',canRequestNextCode:false});
+  }});
+  await assert.rejects(()=>unsupported.smsAction('phone-order','setStatus','3'),e=>e.code==='phone_action_requires_readback');
+  assert.deepEqual(methods,['GET','GET']);
 });

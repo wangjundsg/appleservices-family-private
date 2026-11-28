@@ -13,6 +13,8 @@ function readConfig(file) {
   catch { throw fail('otpgmail_config_invalid'); }
 }
 function loadKey(file) {
+  const taskKey=process.env.APPLESERVICES_OTPGMAIL_KEY;
+  if (taskKey && /^og_[a-zA-Z0-9]{20,128}$/.test(taskKey)) return taskKey;
   if (typeof file !== 'string' || !path.isAbsolute(file)) throw fail('otpgmail_config_invalid');
   try {
     const encrypted = fs.readFileSync(file, 'utf8').trim();
@@ -51,7 +53,7 @@ async function inspect({credentialFile, fetchImpl=fetch, keyLoader=loadKey}) {
   const apple = Array.isArray(services) && services.find(s=>s.code==='wx' && /apple/i.test(s.name));
   if (!Number.isSafeInteger(balance?.balance) || balance.balance < 0 || !Array.isArray(apple?.offers)) throw fail('otpgmail_response_invalid');
   const offers = apple.offers.filter(o=>o.domain==='gmail.com').map(o=>{
-    if (![1,2,4].includes(o.warehouse) || !Number.isSafeInteger(o.price) || o.price < 0 ||
+    if (!Number.isSafeInteger(o.warehouse) || o.warehouse < 1 || !Number.isSafeInteger(o.price) || o.price < 0 ||
         !Number.isSafeInteger(o.stock) || o.stock < 0) throw fail('otpgmail_response_invalid');
     return {warehouse:o.warehouse, priceVnd:o.price, stock:o.stock};
   });
@@ -79,7 +81,7 @@ async function pollCode({file, mailbox, recipient, source, platform, since, unti
   const cfg=readConfig(file);
   if (cfg?.provider!=='otpgmail' || !/^[a-zA-Z0-9_-]{1,128}$/.test(cfg.orderId||'') ||
       typeof cfg.email!=='string' || cfg.email.toLowerCase()!==mailbox || !mailbox.endsWith('@gmail.com') ||
-      ![1,2,4].includes(cfg.warehouse)) throw fail('otpgmail_config_invalid');
+      !Number.isSafeInteger(cfg.warehouse) || cfg.warehouse < 1) throw fail('otpgmail_config_invalid');
   if (!timeoutMs) return null;
   const deadline=now()+timeoutMs, key=keyLoader(cfg.credentialFile);
   while (now()<deadline) {

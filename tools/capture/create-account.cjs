@@ -388,6 +388,10 @@ async function latestEmailCode(since) {
 }
 
 async function smsStatus() {
+  if (arg("sms-provider", "") === "otpgmail") {
+    const {Providers} = require("./workbench-providers.cjs");
+    return new Providers({otpGmailKey: heroKey}).smsAction(activation, "getStatus");
+  }
   const url = `${SMS_API_BASE}?api_key=${heroKey}&action=getStatus&id=${activation}`;
   const res = await fetch(url, {signal: AbortSignal.timeout(15000)});
   if (!res.ok) throw new Error("sms_provider_read_failed");

@@ -1,0 +1,151 @@
+package dashboard
+
+import (
+	"encoding/json"
+	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func workbenchTestServer(t *testing.T) *Server {
+	t.Helper()
+	python, err := exec.LookPath("python")
+	if err != nil {
+		t.Skip("Python unavailable")
+	}
+	repo, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(Config{Dir: t.TempDir(), RepoRoot: repo, Python: python, ManualStart: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.listener.Close() })
+	return s
+}
+
+func workbenchRequest(t *testing.T, s *Server, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	r := httptest.NewRequest(method, s.URL()+"/api/workbench/"+path, strings.NewReader(body))
+	r.Header.Set("X-App-Token", s.token)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	return w
+}
+
+func TestWorkbenchProfileFreezesBaselineAndRedactsKeys(t *testing.T) {
+	s := workbenchTestServer(t)
+	t.Setenv("SMS_API_KEY_HERO", "fixture-secret-key")
+	w := workbenchRequest(t, s, "GET", "profile", "")
+	if w.Code != 200 || strings.Contains(w.Body.String(), "fixture-secret-key") {
+		t.Fatalf("profile status %d", w.Code)
+	}
+	var profile map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &profile); err != nil {
+		t.Fatal(err)
+	}
+	registration := profile["registration"].(map[string]any)
+	if registration["browser_mode"] != "local" || registration["captcha_solver"] != "yes" || registration["account_country"] != "US" {
+		t.Fatal("baseline changed")
+	}
+	backup := profile["backup"].(map[string]any)
+	if backup["retention"] != float64(2) {
+		t.Fatal("retention must be two")
+	}
+	registration["captcha_solver"] = "manual"
+	body, _ := json.Marshal(map[string]any{"profile": profile})
+	w = workbenchRequest(t, s, "POST", "profile", string(body))
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "registration_baseline_required") {
+		t.Fatalf("manual mode response: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestWorkbenchRejectsPurchaseWithoutServerPermission(t *testing.T) {
+	s := workbenchTestServer(t)
+	w := workbenchRequest(t, s, "POST", "batches", `{"requestKey":"fixture-request","kind":"create","count":2}`)
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "purchase_disabled") {
+		t.Fatalf("purchase response: %d %s", w.Code, w.Body.String())
+	}
+	w = workbenchRequest(t, s, "GET", "batches", "")
+	if w.Code != 200 || strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Fatal("rejected purchase created tasks")
+	}
+}
+
+func TestWorkbenchAccountCredentialsAndProxyComeFromBoundInput(t *testing.T) {
+	s := workbenchTestServer(t)
+	account := &Account{ID: "fixture-account", AppleID: "fixture@example.test", Dir: t.TempDir(), CreatedAt: "2026-11-29T00:00:00Z"}
+	s.accounts = []*Account{account}
+	input := map[string]any{"email": account.AppleID, "password": "synthetic-password", "account_country": "US", "browser_mode": "local",
+		"local_browser_proxy": "http://127.0.0.1:12345", "sms": map[string]string{"phone": "5550100", "phonecc": "US", "activation": "fixture-order"}}
+	if err := writeRegisterJSON(filepath.Join(account.Dir, "input.json"), input); err != nil {
+		t.Fatal(err)
+	}
+	w := workbenchRequest(t, s, "GET", "accounts", "")
+	if w.Code != 200 {
+		t.Fatalf("account status %d", w.Code)
+	}
+	var accounts []map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &accounts); err != nil {
+		t.Fatal(err)
+	}
+	if len(accounts) != 1 || accounts[0]["password"] != "synthetic-password" {
+		t.Fatal("saved password unavailable")
+	}
+	metadata := accounts[0]["metadata"].(map[string]any)
+	if metadata["phone"] != "5550100" || metadata["registrationProxy"] != "http://127.0.0.1:12345" {
+		t.Fatal("task binding was lost")
+	}
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("credentials may be cached")
+	}
+}
+
+func TestWorkbenchCatalogCannotPurchase(t *testing.T) {
+	s := workbenchTestServer(t)
+	w := workbenchRequest(t, s, "POST", "catalog", `{"action":"buyPhone"}`)
+	if w.Code != 409 || !strings.Contains(w.Body.String(), "read_only_catalog_required") {
+		t.Fatalf("catalog response: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestWorkbenchSchedulerLockExcludesSecondService(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "scheduler.lock")
+	first, err := lockWorkbenchScheduler(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := lockWorkbenchScheduler(path)
+	if err == nil {
+		second()
+		first()
+		t.Fatal("two schedulers acquired the same workspace")
+	}
+	first()
+	third, err := lockWorkbenchScheduler(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	third()
+}
+
+func TestWorkbenchServesNewHomeAndLegacyControls(t *testing.T) {
+	s := workbenchTestServer(t)
+	for _, item := range []struct{ path, contains string }{
+		{"/", "账户管理"}, {"/legacy", "设备控制台"}, {"/workbench.js", "workbench/batches"}, {"/workbench.css", "grid-template-columns"},
+	} {
+		r := httptest.NewRequest("GET", s.URL()+item.path, nil)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), item.contains) {
+			t.Fatalf("missing asset %s", item.path)
+		}
+		if item.path == "/" && (!strings.Contains(w.Body.String(), s.token) || strings.Contains(w.Body.String(), "__APP_TOKEN__")) {
+			t.Fatal("home capability missing")
+		}
+	}
+}

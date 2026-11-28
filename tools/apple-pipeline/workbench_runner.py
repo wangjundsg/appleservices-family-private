@@ -1,0 +1,154 @@
+"""The one workbench creation path: resources, existing pipeline, final receipt."""
+import argparse
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+from workbench_store import Store
+from workbench_supply import Acquisition, ResourceError, provider_call
+from workbench_backup import exclusive_file
+
+
+def classify(receipt):
+    if receipt.get('status') == 'ready' and receipt.get('handoff_complete') and receipt.get('account_created'):
+        return 'succeeded', False
+    if receipt.get('status') in ('cancelled', 'stopped'):
+        return 'stopped', False
+    if receipt.get('account_created') or receipt.get('registration_started') is not False:
+        return 'needs_review', False
+    safe = receipt.get('reason') in ('registration_page_load_failed', 'registration_input_invalid', 'registration_execution_failed')
+    return ('failed', True) if safe else ('needs_review', False)
+
+
+def build_manifest(task, seed, mail, phone, settings, panel_root, bridge, keys):
+    order, offer = phone['receipt'], phone['request'].get('offer', {})
+    if phone['provider'] == 'hero':
+        dial = str(order.get('countryPhoneCode', ''))
+        number = str(order.get('phoneNumber', '')).lstrip('+')
+        if not dial.isdigit() or not number.startswith(dial):
+            raise ResourceError('phone_receipt_dial_code_invalid')
+        national = number[len(dial):]
+        expiry = order['activationEndTime']
+    else:
+        national = str(order['phoneNational'])
+        if not re.fullmatch(r'\+[0-9]{6,15}', str(order.get('phone', ''))) or not order['phone'].endswith(national):
+            raise ResourceError('phone_receipt_number_invalid')
+        expiry = dt.datetime.fromtimestamp(order['expiresAt'], dt.timezone.utc).isoformat()
+    if not national.isdigit() or not 5 <= len(national) <= 15:
+        raise ResourceError('phone_receipt_number_invalid')
+    job_id = seed['executor']
+    folder = panel_root / job_id
+    registration = task['snapshot']['registration']
+    mail_receipt = mail['receipt']
+    return {
+        'job_id': job_id, 'workbench_task': task['id'], 'workbench_attempt': task['attempt_id'],
+        'email': mail_receipt['email'], 'password': seed['password'],
+        'first': seed['first'], 'last': seed['last'], 'birthday': seed['birthday'],
+        'accept_terms': True, 'family': {'role': 'none'}, 'handoff': 'dashboard',
+        'panel_bridge': bridge, 'account_country': 'US', 'registration_method': 'browser',
+        'browser_mode': 'local', 'page_locale': registration['page_locale'], 'captcha_solver': 'yes',
+        'yescaptcha_key': seed['captchaKey'], 'otpgmail_key': keys['otpgmail'],
+        'egress_mode': 'local', 'local_browser_proxy': registration['local_browser_proxy'], 'roxy': {},
+        'otpgmail_order_file': str(folder / 'otpgmail-order.json'),
+        'sms': {'provider': phone['provider'], 'key': keys[phone['provider']],
+                'api': 'https://otpgmail.net/v1/phone' if phone['provider'] == 'otpgmail' else 'https://hero-sms.com/stubs/handler_api.php',
+                'activation': phone['order_id'], 'phone': national, 'phonecc': phone['request']['iso'],
+                'full_phone': str(order.get('phone') or '+' + str(order.get('phoneNumber', '')).lstrip('+')),
+                'expires_at': expiry, 'can_get_another_sms': True},
+    }
+
+
+def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, execute=None):
+    # Imported only at execution time, preserving module import's no-side-effects contract.
+    import pipeline
+    panel_root = Path(panel_root).resolve()
+    seed = store.task_input(task['id'], seed)
+    if not re.fullmatch(r'reg-[0-9]{8}-[a-f0-9]{16}', seed.get('executor', '')):
+        raise ValueError('invalid_executor_id')
+    store.bind_task(task['id'], seed['executor'])
+    folder = panel_root / seed['executor']
+    bridge = {**bridge, 'url': bridge['url'].split('/api/register/')[0] + '/api/register/' + seed['executor'] + '/handoff'}
+    profile = task['snapshot']
+    registration = profile['registration']
+    if not registration.get('local_browser_proxy') or not seed.get('captchaKey'):
+        raise ResourceError('registration_baseline_not_configured')
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    manifest_path = folder / 'request.json'
+    result_path = folder / 'result.json'
+    if manifest_path.exists():
+        manifest = pipeline.read(manifest_path)
+        if manifest.get('workbench_task') != task['id']:
+            raise ResourceError('executor_ownership_conflict')
+        receipt = pipeline.read(result_path) if result_path.exists() else {}
+        state, retryable = classify(receipt)
+        if not retryable or receipt.get('account_created'):
+            raise ResourceError('existing_execution_requires_readback')
+        # Only a proven pre-submit failure can resume the original registration.
+        # Registered accounts always use the separate fresh activation entry.
+        manifest['panel_bridge'] = bridge
+        pipeline.atomic(manifest_path, manifest)
+        live_input = pipeline.read(folder / 'input.json')
+        live_input['panel_bridge'] = bridge
+        pipeline.atomic(folder / 'input.json', live_input)
+        action = 'resume'
+    else:
+        settings = profile['resources']
+        supply = Acquisition(store, task['id'], settings, call)
+        store.progress(task['id'], task['attempt_id'], 'mailbox')
+        mail = supply.acquire_mail(profile['mailWarehouses'])
+        store.progress(task['id'], task['attempt_id'], 'phone')
+        phone = supply.acquire_phone(profile['phoneCountries'])
+        keys = {}
+        for provider in {'otpgmail', phone['provider']}:
+            keys[provider] = call(settings, action='credentials', provider=provider)['key']
+        manifest = build_manifest(task, seed, mail, phone, settings, panel_root, bridge, keys)
+        manifest['workbench_store'] = str(store.root)
+        mail_order = {'provider': 'otpgmail', 'orderId': mail['order_id'], 'email': mail['receipt']['email'],
+                      'warehouse': mail['receipt']['warehouse'], 'credentialFile': settings.get('credentialFile', '')}
+        pipeline.atomic(folder / 'otpgmail-order.json', mail_order)
+        pipeline.atomic(manifest_path, manifest)
+        action = 'run'
+    store.progress(task['id'], task['attempt_id'], 'create')
+    pipeline.atomic(folder / 'panel.json', {'startedAt': dt.datetime.now(dt.timezone.utc).isoformat(), 'exitCode': None, 'imported': False})
+    execute = execute or pipeline.execute
+    result = execute(action, seed['executor'], str(manifest_path) if action == 'run' else None, allow_purchase=False)
+    state, retryable = classify(result)
+    store.finish(task['id'], task['attempt_id'], state, result.get('stage', ''), result.get('reason', ''), retryable)
+    pipeline.atomic(folder / 'panel.json', {'startedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
+                    'finishedAt': dt.datetime.now(dt.timezone.utc).isoformat(), 'exitCode': 0 if state == 'succeeded' else 3,
+                    'imported': result.get('handoff_complete') is True})
+    return {'state': state, 'reason': result.get('reason', '')}
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--root', required=True)
+    parser.add_argument('--panel-root', required=True)
+    args = parser.parse_args()
+    request = json.loads(sys.stdin.read(2 << 20))
+    os.environ['APPLESERVICES_PIPELINE_STATE'] = args.panel_root
+    store = Store(args.root)
+    task = request['task']
+    try:
+        if request.get('allowPurchase') is not True:
+            raise ResourceError('purchase_disabled')
+        with exclusive_file(store.root / '.runner.lock'):
+            run_create(store, task, request['seed'], args.panel_root, request['bridge'])
+    except Exception as error:
+        reason = str(error)
+        if not re.fullmatch(r'[a-zA-Z_0-9]{1,100}', reason):
+            reason = 'workbench_execution_requires_readback'
+        pending = reason in ('phone_order_pending', 'mailbox_order_pending')
+        harmless = reason in ('mailbox_stock_unavailable', 'number_unavailable_after_180_seconds', 'registration_baseline_not_configured')
+        state = 'waiting' if pending else 'failed' if harmless else 'needs_review'
+        store.finish(task['id'], task['attempt_id'], state, 'resources', reason, harmless)
+        return 3
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

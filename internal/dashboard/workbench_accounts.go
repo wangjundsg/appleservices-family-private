@@ -1,0 +1,163 @@
+package dashboard
+
+import (
+	"context"
+	"time"
+
+	"github.com/Laky-64/appleservices/internal/control"
+)
+
+func (s *Server) workbenchPassword(ctx context.Context, id string) string {
+	var accounts []struct {
+		ID       string `json:"id"`
+		Password string `json:"password"`
+	}
+	if s.workbenchCall(ctx, map[string]any{"operation": "accounts"}, &accounts) != nil {
+		return ""
+	}
+	for _, account := range accounts {
+		if account.ID == id {
+			return account.Password
+		}
+	}
+	return ""
+}
+
+func (s *Server) executeWorkbenchActivation(ctx context.Context, task workbenchTask) {
+	account := s.lookup(task.Account)
+	if account == nil {
+		s.finishWorkbench(ctx, task, "failed", "activate", "account_not_found", false)
+		return
+	}
+	status := s.accountStatus(account)
+	if status.Running && status.Authenticated && acceptedCheckpointReady(account.Dir, account.AppleID) {
+		s.finishWorkbench(ctx, task, "succeeded", "verify", "online_confirmed", false)
+		return
+	}
+	password := s.workbenchPassword(ctx, task.Account)
+	if password == "" {
+		s.finishWorkbench(ctx, task, "waiting", "authenticate", "account_password_required", false)
+		return
+	}
+	if err := archiveActivationAttempt(account.Dir); err != nil {
+		s.finishWorkbench(ctx, task, "failed", "authenticate", "activation_evidence_archive_failed", true)
+		return
+	}
+	var intent struct {
+		Existing bool `json:"existing"`
+	}
+	if s.workbenchCall(ctx, map[string]any{"operation": "begin_operation", "id": task.ID, "step": "fresh-authentication"}, &intent) != nil || intent.Existing {
+		s.finishWorkbench(ctx, task, "needs_review", "authenticate", "activation_start_requires_readback", false)
+		return
+	}
+	result := s.startAccount(ctx, account, credentials{AppleID: account.AppleID, Password: password, TwoFactor: "sms"})
+	if !result.OK {
+		s.finishWorkbench(ctx, task, "needs_review", "authenticate", result.Stage, false)
+		return
+	}
+	_ = s.workbenchCall(ctx, map[string]any{"operation": "finish_operation", "id": task.ID, "step": "fresh-authentication", "result": map[string]any{"worker_pid": result.WorkerPID}}, nil)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	deadline := time.NewTimer(10 * time.Minute)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-deadline.C:
+			s.finishWorkbench(ctx, task, "needs_review", "activate", "activation_confirmation_timeout", false)
+			return
+		case <-ticker.C:
+			status = s.accountStatus(account)
+			stage := "activate"
+			if status.VerificationRequired || status.State == "awaiting_sms" {
+				stage = "verification_required"
+			}
+			_ = s.workbenchCall(ctx, map[string]any{"operation": "progress", "id": task.ID, "attempt": task.Attempt, "stage": stage}, nil)
+			if status.Running && status.Authenticated && acceptedCheckpointReady(account.Dir, account.AppleID) {
+				s.finishWorkbench(ctx, task, "succeeded", "verify", "online_confirmed", false)
+				return
+			}
+			if status.State == "failed" {
+				s.finishWorkbench(ctx, task, "needs_review", status.FailureStage, status.FailureReason, false)
+				return
+			}
+		}
+	}
+}
+
+func (s *Server) executeWorkbenchFamily(ctx context.Context, task workbenchTask) {
+	var member struct {
+		Role      string `json:"role"`
+		Region    string `json:"region"`
+		Organizer string `json:"organizer"`
+	}
+	if s.workbenchCall(ctx, map[string]any{"operation": "family_task", "id": task.ID}, &member) != nil || member.Role == "" {
+		s.finishWorkbench(ctx, task, "needs_review", "family", "family_binding_invalid", false)
+		return
+	}
+	account := s.lookup(task.Account)
+	if account == nil || (member.Region != "CN" && member.Region != "US") {
+		s.finishWorkbench(ctx, task, "waiting", "family", "account_region_requires_verification", false)
+		return
+	}
+	input := handoffInput{Email: account.AppleID, Password: s.workbenchPassword(ctx, account.ID), Family: registrationFamily{
+		Role: member.Role, Region: member.Region, AcceptSubscription: member.Role == "organizer"}}
+	if member.Role == "member" {
+		input.Family.Organizer = member.Organizer
+	}
+	if member.Role == "member" && !s.readyFamilyOrganizer(member.Organizer) {
+		s.finishWorkbench(ctx, task, "waiting", "family", "family_organizer_not_ready", false)
+		return
+	}
+	if member.Role == "organizer" {
+		plan := s.registrationFamilyAction(ctx, account, input, "subscription-plan", "")
+		if plan["ok"] != true {
+			s.finishWorkbench(ctx, task, "needs_review", "subscription", "subscription_readback_required", false)
+			return
+		}
+		if plan["existing"] != true {
+			reason := "subscription_payment_required"
+			if member.Region == "US" {
+				reason = "us_gift_card_and_subscription_verification_required"
+			}
+			s.finishWorkbench(ctx, task, "waiting", "subscription", reason, false)
+			return
+		}
+	}
+	steps := []string{"family-join", "family-join-storage", "family-verify"}
+	if member.Role == "organizer" {
+		steps = []string{"family-create", "family-share", "family-verify"}
+	}
+	for _, step := range steps {
+		_ = s.workbenchCall(ctx, map[string]any{"operation": "progress", "id": task.ID, "attempt": task.Attempt, "stage": step}, nil)
+		var prior struct {
+			Existing bool `json:"existing"`
+		}
+		if step != "family-verify" {
+			if s.workbenchCall(ctx, map[string]any{"operation": "begin_operation", "id": task.ID, "step": step}, &prior) != nil {
+				s.finishWorkbench(ctx, task, "needs_review", step, "family_readback_required", false)
+				return
+			}
+			if prior.Existing {
+				continue
+			}
+		}
+		result := s.registrationFamilyAction(ctx, account, input, step, "")
+		if result["ok"] != true {
+			reason, _ := result["reason"].(string)
+			s.finishWorkbench(ctx, task, "needs_review", step, reason, false)
+			return
+		}
+		if step != "family-verify" {
+			if s.workbenchCall(ctx, map[string]any{"operation": "finish_operation", "id": task.ID, "step": step, "result": map[string]bool{"ok": true}}, nil) != nil {
+				s.finishWorkbench(ctx, task, "needs_review", step, "family_receipt_save_failed", false)
+				return
+			}
+		}
+	}
+	var live control.Result
+	_ = s.callFor(ctx, account.Dir, "/action", control.Action{Action: "family-info"}, &live)
+	cacheSafeActionResult(account, &live)
+	s.finishWorkbench(ctx, task, "succeeded", "family-verify", "family_confirmed", false)
+}

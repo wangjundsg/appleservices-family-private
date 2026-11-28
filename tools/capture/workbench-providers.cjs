@@ -25,7 +25,7 @@ class Providers {
     this.deadline=Date.now()+Math.max(1,Math.min(180000,timeoutMs));
   }
   key(provider) {
-    if (provider==='otpgmail') return this.mailKey ||= this.keyLoader(this.settings.credentialFile);
+    if (provider==='otpgmail') return this.mailKey ||= this.settings.otpGmailKey || this.keyLoader(this.settings.credentialFile);
     const key = this.settings.heroKey || process.env.SMS_API_KEY_HERO || process.env.HERO_API_KEY;
     if (!key) throw fail('hero_key_missing');
     return key;
@@ -97,7 +97,7 @@ class Providers {
     }
     if (provider!=='hero') throw fail('provider_not_supported');
     const {response,text}=await this.request('https://hero-sms.com/api/v1/activations/offers/sms?'+new URLSearchParams({services:service,countries:country}),{
-      headers:{Authorization:this.key('hero'),Accept:'application/json'}});
+      headers:{Authorization:'ApiKey '+this.key('hero'),Accept:'application/json'}});
     let value; try {value=JSON.parse(text);} catch {throw fail('provider_response_invalid');}
     if (!response.ok) throw fail('provider_result_unknown');
     const prices=value?.data?.[service]?.[country]?.map;
@@ -125,6 +125,27 @@ class Providers {
     if (provider==='hero') return this.hero('getStatusV2',{id});
     throw fail('provider_not_supported');
   }
+  async smsAction(id, action, status) {
+    if (!safeID(String(id))) throw fail('provider_order_invalid');
+    const order=await this.otp('phone/orders/'+id);
+    if (order.id!==String(id)) throw fail('provider_order_mismatch');
+    if (order.expiresAt && order.expiresAt<=Date.now()/1000) throw fail('phone_order_expired');
+    if (action==='getStatus') {
+      if (['cancelled','expired','failed','completed'].includes(order.status)) return 'STATUS_CANCEL';
+      if (order.status==='received' && /^\d{6}$/.test(order.code || '') && !order.waitingNextCode) return 'STATUS_OK:'+order.code;
+      if (['waiting','received'].includes(order.status)) return 'STATUS_WAIT_CODE';
+      throw fail('phone_order_not_ready');
+    }
+    if (action!=='setStatus') throw fail('provider_action_invalid');
+    if (status==='3' && order.canRequestNextCode===true) {
+      await this.otp('phone/orders/'+id+'/next',{body:{}});return 'ACCESS_RETRY_GET';
+    }
+    if (status==='8' && order.canCancel===true) {
+      const cancelled=await this.otp('phone/orders/'+id+'/cancel',{body:{}});
+      if (cancelled.status==='cancelled') return 'ACCESS_CANCEL';
+    }
+    throw fail('phone_action_requires_readback');
+  }
   async mailboxOffers() {
     return inspect({credentialFile:this.settings.credentialFile,fetchImpl:this.fetch,keyLoader:()=>this.key('otpgmail')});
   }
@@ -141,6 +162,8 @@ async function dispatch(input, options) {
     case 'phoneOffers':return provider.phoneOffers(input.provider,input.service,input.country);
     case 'buyPhone':return provider.buyPhone(input.offer,input.intent);
     case 'readPhone':return provider.readPhone(input.provider,input.id);
+    case 'smsAction':return provider.smsAction(input.id,input.smsAction,String(input.status || ''));
+    case 'credentials':return {key:provider.key(input.provider)};
     case 'mailboxOffers':return provider.mailboxOffers();
     case 'buyMailbox':return provider.buyMailbox(input.warehouse,input.intent);
     case 'readMailbox':return provider.otp('orders/'+input.id);

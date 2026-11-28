@@ -69,6 +69,7 @@ class Acquisition:
     def acquire_phone(self, selections):
         row = self.existing('phone')
         if row:
+            self.deadline = None
             return self.resolve(row)
         if not selections or len(selections) > 250:
             raise ResourceError('phone_countries_required')
@@ -175,5 +176,9 @@ class Acquisition:
                 raise ValueError()
         except (ValueError, ArithmeticError):
             raise ResourceError('resource_price_requires_review') from None
+        value = str(receipt.get('email', '')).lower() if row['kind'] == 'mail' else str(
+            receipt.get('phoneNumber') if row['provider'] == 'hero' else receipt.get('phone') or
+            receipt.get('country', {}).get('iso', '') + ':' + receipt.get('phoneNational', '')).lstrip('+')
+        self.store.bind_resource(row['id'], row['kind'], value)
         self.store.record_order(row['intent_key'], 'ready', receipt, amount_minor=int(amount))
         return {'provider': row['provider'], 'order_id': order_id, 'receipt': receipt, 'request': request}

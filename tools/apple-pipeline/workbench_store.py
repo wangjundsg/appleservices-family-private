@@ -6,6 +6,7 @@ resource ownership. No network or executor side effects occur in this module.
 from contextlib import contextmanager
 import hashlib
 import json
+import re
 from pathlib import Path
 import sqlite3
 import time
@@ -48,6 +49,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_running_task ON tasks((1)) WHERE state='ru
 CREATE TABLE IF NOT EXISTS attempts (
  id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), ordinal INTEGER NOT NULL,
  state TEXT NOT NULL, started_at REAL NOT NULL, finished_at REAL, UNIQUE(task_id,ordinal));
+CREATE TABLE IF NOT EXISTS task_inputs (
+ task_id TEXT PRIMARY KEY REFERENCES tasks(id), input TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS operations (
+ task_id TEXT NOT NULL REFERENCES tasks(id), step TEXT NOT NULL, state TEXT NOT NULL,
+ result TEXT NOT NULL DEFAULT '{}', PRIMARY KEY(task_id,step));
 CREATE TABLE IF NOT EXISTS events (
  id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL REFERENCES tasks(id),
  attempt_id TEXT REFERENCES attempts(id), state TEXT NOT NULL, stage TEXT NOT NULL,
@@ -58,6 +64,9 @@ CREATE TABLE IF NOT EXISTS orders (
  intent_key TEXT NOT NULL UNIQUE, provider_order_id TEXT,
  state TEXT NOT NULL, currency TEXT NOT NULL, amount_minor INTEGER CHECK(amount_minor>=0),
  receipt TEXT NOT NULL DEFAULT '{}', UNIQUE(provider,provider_order_id));
+CREATE TABLE IF NOT EXISTS resource_bindings (
+ kind TEXT NOT NULL, value TEXT NOT NULL COLLATE NOCASE,
+ order_id TEXT NOT NULL UNIQUE REFERENCES orders(id), PRIMARY KEY(kind,value));
 CREATE TABLE IF NOT EXISTS families (
  id TEXT PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES batches(id),
  region TEXT NOT NULL, state TEXT NOT NULL);
@@ -133,7 +142,11 @@ class Store:
         with self.transaction() as db:
             existing = db.execute('SELECT id,request_hash FROM batches WHERE request_key=?', (request_key,)).fetchone()
             if existing:
-                if existing['request_hash'] != digest:
+                original = db.execute('SELECT snapshot FROM batches WHERE id=?', (existing['id'],)).fetchone()
+                # The server may have saved a new profile since the response was
+                # lost. Compare the request against its ORIGINAL frozen profile.
+                replay = hashlib.sha256(encode([kind, count, json.loads(original['snapshot']), account_ids]).encode()).hexdigest()
+                if existing['request_hash'] != replay:
                     raise ValueError('idempotency_conflict')
                 return existing['id']
             db.execute('INSERT INTO batches(id,request_key,request_hash,kind,snapshot,created_at) VALUES(?,?,?,?,?,?)',
@@ -144,18 +157,26 @@ class Store:
                 tasks.append(task)
                 db.execute('INSERT INTO tasks(id,batch_id,ordinal,account_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
                            (task, batch, n, account_ids[n] if account_ids else None,
-                            'waiting' if kind == 'family' and n >= count // 6 * 6 else 'queued', now, now))
+                            'waiting' if kind == 'family' else 'queued', now, now))
             if kind == 'family':
-                for start in range(0, count, 6):
-                    members = account_ids[start:start+6]
-                    regions = {db.execute('SELECT region FROM accounts WHERE id=?', (a,)).fetchone()[0] for a in members}
-                    if len(regions) != 1:
-                        raise ValueError('family_region_mismatch')
-                    family = identifier('family')
-                    db.execute('INSERT INTO families VALUES(?,?,?,?)', (family, batch, regions.pop(), 'queued' if len(members) == 6 else 'waiting'))
-                    for pos, account in enumerate(members):
-                        db.execute('INSERT INTO family_members VALUES(?,?,?,?,?)',
-                                   (family, account, tasks[start+pos], 'organizer' if pos == 0 else 'member', pos))
+                for account, task in zip(account_ids, tasks):
+                    region = db.execute('SELECT region FROM accounts WHERE id=?', (account,)).fetchone()[0]
+                    # Fill only an untouched partial group in the same region.
+                    # Existing tasks retain their batch, role and frozen profile.
+                    partial = db.execute("SELECT f.id,count(m.account_id) AS size FROM families f "
+                        "JOIN family_members m ON m.family_id=f.id JOIN tasks t ON t.id=m.task_id "
+                        "JOIN batches b ON b.id=t.batch_id WHERE f.region=? AND f.state='waiting' "
+                        "GROUP BY f.id HAVING count(*)<6 AND sum(t.state!='waiting' OR b.stopped!=0)=0 "
+                        "AND NOT EXISTS(SELECT 1 FROM family_members x JOIN attempts a ON a.task_id=x.task_id WHERE x.family_id=f.id) "
+                        "ORDER BY min(t.created_at),f.id LIMIT 1", (region,)).fetchone()
+                    family, pos = (partial['id'], partial['size']) if partial else (identifier('family'), 0)
+                    if not partial:
+                        db.execute('INSERT INTO families VALUES(?,?,?,?)', (family, batch, region, 'waiting'))
+                    db.execute('INSERT INTO family_members VALUES(?,?,?,?,?)',
+                               (family, account, task, 'organizer' if pos == 0 else 'member', pos))
+                    if pos == 5:
+                        db.execute("UPDATE families SET state='queued' WHERE id=?", (family,))
+                        db.execute("UPDATE tasks SET state='queued',updated_at=? WHERE id IN (SELECT task_id FROM family_members WHERE family_id=?)", (now, family))
         return batch
 
     def batches(self):
@@ -229,6 +250,26 @@ class Store:
             db.execute("UPDATE tasks SET state='needs_review',retryable=0,reason='interrupted_requires_readback',updated_at=? WHERE state='running'", (now,))
             db.execute("UPDATE attempts SET state='needs_review',finished_at=? WHERE state='running'", (now,))
 
+    def continue_waiting(self, task):
+        # This is admission to the existing executor, never an override for an
+        # ambiguous mutation. Resource executors read the bound order first.
+        allowed = {'phone_order_pending', 'mailbox_order_pending',
+                   'family_organizer_not_ready', 'subscription_payment_required',
+                   'us_gift_card_and_subscription_verification_required',
+                   'account_region_requires_verification', 'account_password_required'}
+        with self.transaction() as db:
+            row = db.execute('SELECT * FROM tasks WHERE id=?', (task,)).fetchone()
+            if not row or row['state'] != 'waiting' or row['reason'] not in allowed:
+                raise ValueError('task_not_continuable')
+            if db.execute("SELECT 1 FROM operations WHERE task_id=? AND state!='succeeded'", (task,)).fetchone():
+                raise ValueError('operation_requires_readback')
+            if db.execute("SELECT 1 FROM orders WHERE task_id=? AND (state IN ('unknown','intent','needs_review') OR (state='pending' AND provider_order_id IS NULL))", (task,)).fetchone():
+                raise ValueError('order_readback_required')
+            now = time.time()
+            db.execute("UPDATE tasks SET state='queued',updated_at=? WHERE id=?", (now, task))
+            db.execute('UPDATE batches SET stopped=0 WHERE id=?', (row['batch_id'],))
+            self._event(db, task, None, 'queued', row['stage'], 'continued_existing_task', now)
+
     def order_intent(self, task, provider, kind, intent_key, currency, request=None):
         if kind not in ('mail', 'phone') or currency not in ('USD', 'VND') or provider not in ('hero', 'otpgmail'):
             raise ValueError('invalid_order')
@@ -268,15 +309,17 @@ class Store:
                        (state, encode(previous), provider_order_id, amount_minor, intent_key))
 
     def account(self, account_id, email, password, region, device_dir, metadata=None, created_at=None):
-        if not account_id or not email or not device_dir or region not in ('US', 'CN', ''):
+        if not account_id or not email or not device_dir or not re.fullmatch(r'(?:[A-Z]{2})?', region):
             raise ValueError('invalid_account')
         with self.transaction() as db:
             old = db.execute('SELECT * FROM accounts WHERE id=?', (account_id,)).fetchone()
             if old and (old['email'].lower() != email.lower() or old['device_dir'] != device_dir):
                 raise ValueError('account_identity_conflict')
             if old:
-                db.execute('UPDATE accounts SET password=?,metadata=? WHERE id=?',
-                           (password or old['password'], encode({**json.loads(old['metadata']), **(metadata or {})}), account_id))
+                if region and old['region'] and region != old['region']:
+                    raise ValueError('account_region_conflict')
+                db.execute('UPDATE accounts SET password=?,region=?,metadata=? WHERE id=?',
+                           (password or old['password'], region or old['region'], encode({**json.loads(old['metadata']), **(metadata or {})}), account_id))
             else:
                 db.execute('INSERT INTO accounts VALUES(?,?,?,?,?,?,?)',
                            (account_id, email, password, region, created_at or time.time(), device_dir, encode(metadata or {})))
@@ -293,6 +336,67 @@ class Store:
             db.execute('UPDATE tasks SET executor_id=COALESCE(?,executor_id),account_id=COALESCE(?,account_id),updated_at=? WHERE id=?',
                        (executor_id, account_id, time.time(), task))
 
+    def task_input(self, task, seed=None):
+        with self.transaction() as db:
+            row = db.execute('SELECT input FROM task_inputs WHERE task_id=?', (task,)).fetchone()
+            if row:
+                return json.loads(row['input'])
+            if seed is None:
+                return None
+            db.execute('INSERT INTO task_inputs VALUES(?,?)', (task, encode(seed)))
+            return seed
+
+    def progress(self, task, attempt, stage, reason=''):
+        with self.transaction() as db:
+            if not db.execute("SELECT 1 FROM attempts WHERE id=? AND task_id=? AND state='running'", (attempt, task)).fetchone():
+                raise ValueError('attempt_not_running')
+            now = time.time()
+            db.execute('UPDATE tasks SET stage=?,reason=?,updated_at=? WHERE id=?', (stage, reason, now, task))
+            self._event(db, task, attempt, 'running', stage, reason, now)
+
+    def running(self):
+        with self.connection() as db:
+            return [dict(row) for row in db.execute("SELECT t.*,a.id AS attempt_id,b.kind,b.snapshot FROM tasks t JOIN attempts a ON a.task_id=t.id JOIN batches b ON b.id=t.batch_id WHERE t.state='running' AND a.state='running'")]
+
+    def families(self):
+        with self.connection() as db:
+            result = []
+            for row in db.execute('SELECT * FROM families ORDER BY rowid DESC'):
+                family = dict(row)
+                family['members'] = [dict(member) for member in db.execute(
+                    'SELECT m.*,a.email,t.state,t.stage,t.reason FROM family_members m JOIN accounts a ON a.id=m.account_id JOIN tasks t ON t.id=m.task_id WHERE m.family_id=? ORDER BY m.position', (row['id'],))]
+                states = [member['state'] for member in family['members']]
+                family['state'] = 'waiting'
+                if len(states) == 6:
+                    if all(s == 'succeeded' for s in states):
+                        family['state'] = 'succeeded'
+                    elif all(s == 'stopped' for s in states):
+                        family['state'] = 'stopped'
+                    else:
+                        family['state'] = next((state for state in ('running', 'needs_review', 'failed', 'waiting', 'queued') if state in states), 'waiting')
+                result.append(family)
+            return result
+
+    def family_task(self, task):
+        with self.connection() as db:
+            row = db.execute('SELECT m.*,f.region,(SELECT account_id FROM family_members WHERE family_id=m.family_id AND position=0) AS organizer FROM family_members m JOIN families f ON f.id=m.family_id WHERE task_id=?', (task,)).fetchone()
+            return dict(row) if row else None
+
+    def begin_operation(self, task, step):
+        with self.transaction() as db:
+            row = db.execute('SELECT state,result FROM operations WHERE task_id=? AND step=?', (task, step)).fetchone()
+            if row:
+                if row['state'] != 'succeeded':
+                    raise ValueError('operation_requires_readback')
+                return {'existing': True, 'result': json.loads(row['result'])}
+            db.execute("INSERT INTO operations(task_id,step,state) VALUES(?,?,'unknown')", (task, step))
+            return {'existing': False}
+
+    def finish_operation(self, task, step, result):
+        with self.transaction() as db:
+            if db.execute("UPDATE operations SET state='succeeded',result=? WHERE task_id=? AND step=? AND state='unknown'", (encode(result), task, step)).rowcount != 1:
+                raise ValueError('operation_not_pending')
+
     def bind_order(self, intent_key, provider_order_id, state, amount_minor, receipt):
         if not provider_order_id or type(amount_minor) is not int or amount_minor < 0 or state not in ('pending', 'ready', 'completed', 'cancelled'):
             raise ValueError('invalid_receipt')
@@ -302,6 +406,15 @@ class Store:
                 raise ValueError('order_binding_conflict')
             db.execute('UPDATE orders SET provider_order_id=?,state=?,amount_minor=?,receipt=? WHERE intent_key=?',
                        (provider_order_id, state, amount_minor, encode(receipt), intent_key))
+
+    def bind_resource(self, order, kind, value):
+        with self.transaction() as db:
+            existing = db.execute('SELECT order_id FROM resource_bindings WHERE kind=? AND value=?', (kind, value)).fetchone()
+            if existing:
+                if existing['order_id'] != order:
+                    raise ValueError('resource_already_bound')
+                return
+            db.execute('INSERT INTO resource_bindings VALUES(?,?,?)', (kind, value, order))
 
     def save_profile(self, profile):
         with self.transaction() as db:

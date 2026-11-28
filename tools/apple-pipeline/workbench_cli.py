@@ -1,0 +1,166 @@
+"""Authenticated dashboard's private JSON IPC; never expose this as a network service."""
+import argparse
+import json
+import re
+import sys
+
+from workbench_store import Store
+from workbench_supply import provider_call, ResourceError
+
+
+def validate_profile(profile):
+    if not isinstance(profile, dict):
+        raise ValueError('invalid_profile')
+    registration = profile.get('registration', {})
+    if (registration.get('browser_mode') != 'local' or registration.get('account_country') != 'US'
+            or registration.get('captcha_solver') != 'yes' or registration.get('egress_mode') != 'local'
+            or registration.get('page_locale') not in ('en-US', 'zh-CN')):
+        raise ValueError('registration_baseline_required')
+    countries = profile.get('phoneCountries', [])
+    if not isinstance(countries, list) or len(countries) > 250:
+        raise ValueError('invalid_country_queue')
+    seen = set()
+    for country in countries:
+        if not isinstance(country, dict) or country.get('provider') not in ('hero', 'otpgmail'):
+            raise ValueError('invalid_country_queue')
+        if not all(re.fullmatch(r'[A-Za-z0-9_-]{1,128}', str(country.get(k, ''))) for k in ('service', 'id')) or not re.fullmatch(r'[A-Z]{2}', str(country.get('iso', ''))):
+            raise ValueError('invalid_country_queue')
+        key = (country['provider'], country['id'])
+        if key in seen:
+            raise ValueError('duplicate_country')
+        seen.add(key)
+    warehouses = profile.get('mailWarehouses', [])
+    if not isinstance(warehouses, list) or any(type(w) is not int or w < 1 for w in warehouses) or len(set(warehouses)) != len(warehouses):
+        raise ValueError('invalid_mail_warehouses')
+    if profile.get('backup', {}) != {'retention': 2, 'intervalMinutes': 60}:
+        raise ValueError('two_backup_generations_required')
+    if not isinstance(profile.get('resources', {}), dict):
+        raise ValueError('invalid_resources')
+    return profile
+
+
+def public_profile(profile):
+    if profile is None:
+        return None
+    resources = profile.get('resources', {})
+    return {k: profile.get(k) for k in ('version', 'registration', 'phoneCountries', 'mailWarehouses', 'backup')} | {
+        'resources': {'credentialFile': resources.get('credentialFile', ''),
+                      'heroConfigured': bool(resources.get('heroKey')),
+                      'otpgmailConfigured': bool(resources.get('otpGmailKey') or resources.get('credentialFile'))}}
+
+
+def dispatch(store, request):
+    operation = request['operation']
+    if operation == 'initialize':
+        if store.profile() is None:
+            store.save_profile(validate_profile(request['profile']))
+        return public_profile(store.profile())
+    if operation == 'profile':
+        return public_profile(store.profile())
+    if operation == 'save_profile':
+        prior = store.profile() or {}
+        profile = request['profile']
+        profile.pop('version', None)
+        # Empty password fields mean retain the saved key, not erase it.
+        resources = {**prior.get('resources', {}), **profile.get('resources', {})}
+        for key in ('heroKey', 'otpGmailKey'):
+            if not resources.get(key) and prior.get('resources', {}).get(key):
+                resources[key] = prior['resources'][key]
+        profile['resources'] = resources
+        store.save_profile(validate_profile(profile))
+        return public_profile(store.profile())
+    if operation == 'create_batch':
+        profile = store.profile()
+        if profile is None:
+            raise ValueError('profile_required')
+        if request['kind'] == 'create' and not profile['phoneCountries']:
+            raise ValueError('phone_countries_required')
+        return {'id': store.create_batch(request['requestKey'], request['kind'], request['count'], profile, request.get('accounts'))}
+    if operation == 'batches':
+        batches = store.batches()
+        for batch in batches:
+            batch['snapshot'] = public_profile(batch['snapshot'])
+        return batches
+    if operation == 'stop':
+        store.stop(request['id'])
+        return {'ok': True}
+    if operation == 'retry':
+        store.retry(request['id'])
+        return {'ok': True}
+    if operation == 'continue':
+        store.continue_waiting(request['id'])
+        return {'ok': True}
+    if operation == 'claim':
+        return store.claim()
+    if operation == 'running':
+        return store.running()
+    if operation == 'recover':
+        from workbench_backup import exclusive_file
+        try:
+            with exclusive_file(store.root / '.runner.lock'):
+                store.recover_interrupted()
+        except OSError:
+            return {'busy': True}
+        return {'busy': False}
+    if operation == 'progress':
+        store.progress(request['id'], request['attempt'], request['stage'], request.get('reason', ''))
+        return {'ok': True}
+    if operation == 'finish':
+        store.finish(request['id'], request['attempt'], request['state'], request.get('stage', ''),
+                     request.get('reason', ''), request.get('retryable', False))
+        return {'ok': True}
+    if operation == 'bind_task':
+        store.bind_task(request['id'], request.get('executor'), request.get('account'))
+        return {'ok': True}
+    if operation == 'accounts':
+        return store.accounts()
+    if operation == 'families':
+        return store.families()
+    if operation == 'family_task':
+        return store.family_task(request['id'])
+    if operation == 'begin_operation':
+        return store.begin_operation(request['id'], request['step'])
+    if operation == 'finish_operation':
+        store.finish_operation(request['id'], request['step'], request['result'])
+        return {'ok': True}
+    if operation == 'import_accounts':
+        for row in request['accounts']:
+            store.account(row['id'], row['email'], row.get('password', ''), row.get('region', ''),
+                          row['device_dir'], row.get('metadata'), row.get('created_at'))
+            executor = row.get('metadata', {}).get('registrationTask')
+            if executor:
+                with store.transaction() as db:
+                    db.execute('UPDATE tasks SET account_id=? WHERE executor_id=? AND account_id IS NULL', (row['id'], executor))
+        return {'ok': True}
+    if operation == 'catalog':
+        profile = store.profile()
+        query = request['query']
+        if query.get('action') not in ('countries', 'phoneOffers', 'mailboxOffers'):
+            raise ValueError('read_only_catalog_required')
+        return provider_call(profile['resources'], **query)
+    raise ValueError('unknown_operation')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--root', required=True)
+    args = parser.parse_args()
+    try:
+        request = json.loads(sys.stdin.read(2 << 20))
+        result = dispatch(Store(args.root), request)
+        print(json.dumps({'ok': True, 'data': result}, ensure_ascii=False))
+    except (ValueError, ResourceError) as error:
+        code = str(error)
+        if not re.fullmatch(r'[a-zA-Z_0-9]{1,100}', code):
+            code = 'workbench_data_invalid'
+        print(json.dumps({'ok': False, 'error': code}))
+        return 1
+    except Exception:
+        # SQLite paths and upstream receipts can include private account data.
+        print(json.dumps({'ok': False, 'error': 'workbench_storage_unavailable'}))
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

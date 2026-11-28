@@ -1,0 +1,418 @@
+package dashboard
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Laky-64/appleservices/internal/control"
+	"github.com/Laky-64/appleservices/internal/privatefs"
+)
+
+func (s *Server) workbenchRoot() string { return filepath.Join(s.config.Dir, "workbench") }
+
+func (s *Server) workbenchCall(ctx context.Context, request any, result any) error {
+	if err := privatefs.EnsureDir(s.workbenchRoot()); err != nil {
+		return errors.New("workbench_storage_unavailable")
+	}
+	input, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	python := s.config.Python
+	if python == "" {
+		python = "python"
+	}
+	command := exec.CommandContext(ctx, python, filepath.Join(s.config.RepoRoot, "tools", "apple-pipeline", "workbench_cli.py"), "--root", s.workbenchRoot())
+	command.Dir = s.config.RepoRoot
+	command.Stdin = bytes.NewReader(input)
+	configureProcess(command)
+	output, runErr := command.Output()
+	var envelope struct {
+		OK    bool            `json:"ok"`
+		Error string          `json:"error"`
+		Data  json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(output, &envelope) != nil {
+		return errors.New("workbench_storage_unavailable")
+	}
+	if !envelope.OK {
+		if envelope.Error == "" {
+			return errors.New("workbench_storage_unavailable")
+		}
+		return errors.New(envelope.Error)
+	}
+	if runErr != nil {
+		return errors.New("workbench_storage_unavailable")
+	}
+	if result != nil {
+		return json.Unmarshal(envelope.Data, result)
+	}
+	return nil
+}
+
+func (s *Server) initializeWorkbench(ctx context.Context) error {
+	settings, _ := s.registerSettings()
+	profile := map[string]any{
+		"registration":   map[string]any{"browser_mode": "local", "account_country": "US", "captcha_solver": "yes", "page_locale": "en-US", "egress_mode": "local", "local_browser_proxy": settings.Resources.LocalBrowserProxy},
+		"resources":      map[string]any{"credentialFile": settings.Resources.CredentialFile, "heroKey": smsKey("hero"), "captchaKey": os.Getenv("YESCAPTCHA_KEY")},
+		"phoneCountries": []any{}, "mailWarehouses": []int{},
+		"backup": map[string]int{"retention": 2, "intervalMinutes": 60},
+	}
+	return s.workbenchCall(ctx, map[string]any{"operation": "initialize", "profile": profile}, nil)
+}
+
+func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
+	s.accountsMu.Lock()
+	accounts := append([]*Account(nil), s.accounts...)
+	s.accountsMu.Unlock()
+	rows := make([]map[string]any, 0, len(accounts))
+	for _, account := range accounts {
+		if account.AppleID == "" {
+			continue
+		}
+		metadata := map[string]any{"name": account.Name}
+		password, region := "", ""
+		var origin struct {
+			JobID string `json:"job_id"`
+		}
+		folder := account.Dir
+		if readRegisterJSON(filepath.Join(account.Dir, "registration-origin.json"), &origin) == nil && registerIDPattern.MatchString(origin.JobID) {
+			folder = s.registerFolder(origin.JobID)
+			metadata["registrationTask"] = origin.JobID
+		}
+		var input struct {
+			Email       string `json:"email"`
+			Password    string `json:"password"`
+			Region      string `json:"account_country"`
+			BrowserMode string `json:"browser_mode"`
+			Egress      string `json:"egress_mode"`
+			Proxy       string `json:"local_browser_proxy"`
+			SMS         struct {
+				Phone      string `json:"phone"`
+				FullPhone  string `json:"full_phone"`
+				Country    string `json:"phonecc"`
+				Activation string `json:"activation"`
+				Provider   string `json:"provider"`
+			} `json:"sms"`
+		}
+		if readRegisterJSON(filepath.Join(folder, "input.json"), &input) == nil && strings.EqualFold(input.Email, account.AppleID) {
+			password, region = input.Password, input.Region
+			metadata["phone"], metadata["phoneCountry"] = input.SMS.Phone, input.SMS.Country
+			if input.SMS.FullPhone != "" {
+				metadata["phone"] = input.SMS.FullPhone
+			}
+			metadata["phoneOrder"], metadata["phoneProvider"] = input.SMS.Activation, input.SMS.Provider
+			metadata["browserMode"], metadata["registrationProxy"] = input.BrowserMode, input.Proxy
+			metadata["registrationEgress"] = input.Egress
+		}
+		if password == "" && s.mailBridgeReady(account) {
+			var credentials control.BridgeCredentials
+			if s.callFor(ctx, account.Dir, "/bridge-credentials", struct{}{}, &credentials) == nil && strings.EqualFold(credentials.AppleID, account.AppleID) {
+				password = credentials.Password
+			}
+		}
+		created, _ := time.Parse(time.RFC3339, account.CreatedAt)
+		row := map[string]any{"id": account.ID, "email": account.AppleID, "password": password, "region": region, "device_dir": account.Dir, "metadata": metadata}
+		if !created.IsZero() {
+			row["created_at"] = created.Unix()
+		}
+		rows = append(rows, row)
+	}
+	return s.workbenchCall(ctx, map[string]any{"operation": "import_accounts", "accounts": rows}, nil)
+}
+
+func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 75*time.Second)
+	defer cancel()
+	if err := s.initializeWorkbench(ctx); err != nil {
+		workbenchError(w, err)
+		return
+	}
+	path := strings.TrimPrefix(r.URL.Path, "/api/workbench/")
+	var request map[string]any
+	switch {
+	case path == "profile" && r.Method == "GET":
+		request = map[string]any{"operation": "profile"}
+	case path == "profile" && r.Method == "POST":
+		var body struct {
+			Profile map[string]any `json:"profile"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		registration, _ := body.Profile["registration"].(map[string]any)
+		proxy, _ := registration["local_browser_proxy"].(string)
+		if proxy != "" && !validLocalBrowserProxy(proxy) {
+			workbenchError(w, errors.New("local_browser_proxy_invalid"))
+			return
+		}
+		request = map[string]any{"operation": "save_profile", "profile": body.Profile}
+	case path == "catalog" && r.Method == "POST":
+		var body map[string]any
+		if !readJSON(w, r, &body) {
+			return
+		}
+		request = map[string]any{"operation": "catalog", "query": body}
+	case path == "batches" && r.Method == "GET":
+		request = map[string]any{"operation": "batches"}
+	case path == "families" && r.Method == "GET":
+		request = map[string]any{"operation": "families"}
+	case path == "batches" && r.Method == "POST":
+		var body struct {
+			RequestKey string   `json:"requestKey"`
+			Kind       string   `json:"kind"`
+			Count      int      `json:"count"`
+			Accounts   []string `json:"accounts"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		if body.Kind == "create" && !s.config.AllowPurchase {
+			workbenchError(w, errors.New("purchase_disabled"))
+			return
+		}
+		if body.Kind != "create" && body.Kind != "proxy_check" {
+			if err := s.syncWorkbenchAccounts(ctx); err != nil {
+				workbenchError(w, err)
+				return
+			}
+			for _, id := range body.Accounts {
+				if s.lookup(id) == nil {
+					workbenchError(w, errors.New("account_not_found"))
+					return
+				}
+			}
+		}
+		request = map[string]any{"operation": "create_batch", "requestKey": body.RequestKey, "kind": body.Kind, "count": body.Count, "accounts": body.Accounts}
+	case path == "accounts" && r.Method == "GET":
+		if err := s.syncWorkbenchAccounts(ctx); err != nil {
+			workbenchError(w, err)
+			return
+		}
+		var rows []map[string]any
+		if err := s.workbenchCall(ctx, map[string]any{"operation": "accounts"}, &rows); err != nil {
+			workbenchError(w, err)
+			return
+		}
+		for _, row := range rows {
+			id, _ := row["id"].(string)
+			if account := s.lookup(id); account != nil {
+				row["status"] = s.accountStatus(account)
+				row["activated"] = acceptedCheckpointReady(account.Dir, account.AppleID)
+				family, checked, stale := readFamilyCache(account)
+				row["family"], row["familyCheckedAt"], row["familyStale"] = family, checked, stale
+			}
+		}
+		json.NewEncoder(w).Encode(rows)
+		return
+	case (path == "stop" || path == "retry" || path == "continue") && r.Method == "POST":
+		var body struct {
+			ID string `json:"id"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		request = map[string]any{"operation": path, "id": body.ID}
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	var result any
+	if err := s.workbenchCall(ctx, request, &result); err != nil {
+		workbenchError(w, err)
+		return
+	}
+	json.NewEncoder(w).Encode(result)
+}
+
+func workbenchError(w http.ResponseWriter, err error) {
+	w.WriteHeader(http.StatusConflict)
+	json.NewEncoder(w).Encode(map[string]any{"ok": false, "reason": err.Error()})
+}
+
+type workbenchTask struct {
+	ID       string         `json:"id"`
+	Attempt  string         `json:"attempt_id"`
+	Account  string         `json:"account_id"`
+	Kind     string         `json:"kind"`
+	Executor string         `json:"executor_id"`
+	Snapshot map[string]any `json:"snapshot"`
+}
+
+func (s *Server) finishWorkbench(ctx context.Context, task workbenchTask, state, stage, reason string, retryable bool) {
+	_ = s.workbenchCall(ctx, map[string]any{"operation": "finish", "id": task.ID, "attempt": task.Attempt, "state": state, "stage": stage, "reason": reason, "retryable": retryable}, nil)
+}
+
+func (s *Server) maintainWorkbench(ctx context.Context) {
+	var unlock func()
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if _, err := os.Stat(filepath.Join(s.workbenchRoot(), "workbench.sqlite3")); err != nil {
+			continue
+		}
+		if unlock == nil {
+			var err error
+			unlock, err = lockWorkbenchScheduler(filepath.Join(s.workbenchRoot(), ".scheduler.lock"))
+			if err != nil {
+				continue
+			}
+		}
+		var recovery struct {
+			Busy bool `json:"busy"`
+		}
+		if err := s.workbenchCall(ctx, map[string]any{"operation": "recover"}, &recovery); err != nil || recovery.Busy {
+			continue
+		}
+		var task workbenchTask
+		if err := s.workbenchCall(ctx, map[string]any{"operation": "claim"}, &task); err != nil || task.ID == "" {
+			continue
+		}
+		s.executeWorkbenchTask(ctx, task)
+	}
+}
+
+func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
+	if task.Kind == "family" {
+		s.executeWorkbenchFamily(ctx, task)
+		return
+	}
+	if task.Kind == "activate" {
+		s.executeWorkbenchActivation(ctx, task)
+		return
+	}
+	if task.Kind == "verify" {
+		account := s.lookup(task.Account)
+		if account == nil {
+			s.finishWorkbench(ctx, task, "failed", "verify", "account_not_found", false)
+			return
+		}
+		var live control.View
+		if err := s.callFor(ctx, account.Dir, "/view", nil, &live); err != nil {
+			s.finishWorkbench(ctx, task, "needs_review", "verify", "worker_unavailable", false)
+			return
+		}
+		status := s.accountStatus(account)
+		if status.Running && status.Authenticated && acceptedCheckpointReady(account.Dir, account.AppleID) {
+			s.finishWorkbench(ctx, task, "succeeded", "verify", "online_confirmed", false)
+		} else {
+			s.finishWorkbench(ctx, task, "needs_review", "verify", "online_not_confirmed", false)
+		}
+		return
+	}
+	if task.Kind != "create" {
+		s.finishWorkbench(ctx, task, "needs_review", task.Kind, "executor_not_connected", false)
+		return
+	}
+	if !s.config.AllowPurchase {
+		s.finishWorkbench(ctx, task, "failed", "preflight", "purchase_disabled", false)
+		return
+	}
+	for _, file := range []string{s.config.Worker, filepath.Join(s.config.RepoRoot, "bin", "login.exe"), filepath.Join(s.config.RepoRoot, "bin", "appleweb.exe"), filepath.Join(s.config.RepoRoot, "bin", "trusted-device.exe")} {
+		if info, err := os.Stat(file); err != nil || !info.Mode().IsRegular() {
+			s.finishWorkbench(ctx, task, "failed", "preflight", "activation_program_missing", true)
+			return
+		}
+	}
+	if check := s.activationRuntimeCheck(); !check.OK {
+		s.finishWorkbench(ctx, task, "failed", "preflight", "activation_runtime_unavailable", true)
+		return
+	}
+	if _, err := exec.LookPath("node"); err != nil {
+		s.finishWorkbench(ctx, task, "failed", "preflight", "node_unavailable", true)
+		return
+	}
+	if _, err := os.Stat(filepath.Join(s.config.RepoRoot, ".tools", "js", "node_modules", "playwright-core")); err != nil {
+		s.finishWorkbench(ctx, task, "failed", "preflight", "browser_runtime_unavailable", true)
+		return
+	}
+	identity, err := newRegistrationIdentity(time.Now())
+	if err != nil {
+		s.finishWorkbench(ctx, task, "failed", "preflight", "identity_unavailable", true)
+		return
+	}
+	password, err := generateRegistrationPassword(rand.Reader)
+	if err != nil {
+		s.finishWorkbench(ctx, task, "failed", "preflight", "password_generation_failed", true)
+		return
+	}
+	random := make([]byte, 8)
+	if _, err = rand.Read(random); err != nil {
+		s.finishWorkbench(ctx, task, "failed", "preflight", "identity_unavailable", true)
+		return
+	}
+	executor := "reg-" + time.Now().Format("20060102") + "-" + hex.EncodeToString(random)
+	resources, _ := task.Snapshot["resources"].(map[string]any)
+	seed := map[string]any{"executor": executor, "first": identity.First, "last": identity.Last, "birthday": identity.Birthday, "password": password, "captchaKey": resources["captchaKey"]}
+	body := map[string]any{"task": task, "seed": seed, "allowPurchase": true,
+		"bridge": map[string]string{"url": s.URL() + "/api/register/" + executor + "/handoff", "token": s.token}}
+	data, err := json.Marshal(body)
+	if err != nil {
+		s.finishWorkbench(ctx, task, "failed", "preflight", "task_input_invalid", false)
+		return
+	}
+	python := s.config.Python
+	if python == "" {
+		python = "python"
+	}
+	command := exec.Command(python, filepath.Join(s.config.RepoRoot, "tools", "apple-pipeline", "workbench_runner.py"), "--root", s.workbenchRoot(), "--panel-root", s.registerRoot())
+	command.Dir = s.config.RepoRoot
+	command.Stdin = bytes.NewReader(data)
+	configureProcess(command)
+	if err := command.Start(); err != nil {
+		s.finishWorkbench(ctx, task, "failed", "preflight", "executor_start_failed", true)
+		return
+	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return // Owned child records its result; do not replay it after restart.
+		case <-done:
+			// The runner normally finished the attempt itself. A crash stays uncertain.
+			s.finishWorkbench(ctx, task, "needs_review", "execution", "executor_interrupted_requires_readback", false)
+			_ = s.syncWorkbenchAccounts(ctx)
+			return
+		case <-ticker.C:
+			var rows []struct {
+				ID       string `json:"id"`
+				Executor string `json:"executor_id"`
+			}
+			if s.workbenchCall(ctx, map[string]any{"operation": "running"}, &rows) != nil {
+				continue
+			}
+			for _, row := range rows {
+				if row.ID != task.ID || !registerIDPattern.MatchString(row.Executor) {
+					continue
+				}
+				var receipt pipelineReceipt
+				if readRegisterJSON(filepath.Join(s.registerFolder(row.Executor), "result.json"), &receipt) == nil {
+					_ = s.workbenchCall(ctx, map[string]any{"operation": "progress", "id": task.ID, "attempt": task.Attempt, "stage": receipt.Stage, "reason": receipt.Reason}, nil)
+				}
+			}
+		}
+	}
+}

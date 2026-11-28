@@ -305,6 +305,7 @@ func maskAccount(appleID string) string {
 
 func (s *Server) URL() string { return "http://" + s.listener.Addr().String() }
 func (s *Server) Serve(ctx context.Context) error {
+	go s.maintainWorkbench(ctx)
 	if !s.config.ManualStart {
 		go s.maintainRegistrations(ctx)
 		go s.maintainCNFamily(ctx)
@@ -1252,6 +1253,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		switch {
+		case strings.HasPrefix(r.URL.Path, "/api/workbench/"):
+			s.serveWorkbench(w, r)
+			return
 		case r.Method == "GET" && r.URL.Path == "/api/network-config":
 			json.NewEncoder(w).Encode(networkConfiguration())
 			return
@@ -1433,9 +1437,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	file := ""
 	switch r.URL.Path {
-	case "/":
+	case "/", "/workbench":
+		file = "workbench.html"
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	case "/legacy":
 		file = "index.html"
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	case "/workbench.js":
+		file = "workbench.js"
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	case "/workbench.css":
+		file = "workbench.css"
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
 	case "/cn-family.js":
 		file = "cn-family.js"
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
@@ -1460,7 +1473,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if file == "index.html" {
+	if file == "index.html" || file == "workbench.html" {
 		data = bytes.ReplaceAll(data, []byte("__APP_TOKEN__"), []byte(s.token))
 	}
 	w.Write(data)

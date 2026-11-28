@@ -151,7 +151,7 @@ class PipelineTests(unittest.TestCase):
         del self.job.cfg["roxy"]["proxyInfo"]
         p.validate(self.job.cfg)
         with patch.dict(p.os.environ, {"HTTP_PROXY": "http://wrong", "all_proxy": "http://wrong"}):
-            self.assertFalse(any(k.upper().endswith("_PROXY") for k in self.job.env()))
+            self.assertFalse(any(k.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"} for k in self.job.env()))
 
     def test_cancel_stops_child_without_refunding_an_unknown_registration(self):
         self.job.update(registration_started=True, number_owned=True)

@@ -23,6 +23,7 @@ class StoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'idempotency_conflict'):
             self.batch(count=3)
         self.store.save_profile({'countries': ['US']})
+        self.assertEqual(batch, self.batch(snapshot={'countries': ['US']}))
         self.assertEqual(['PT', 'US'], self.store.batches()[0]['snapshot']['countries'])
         self.assertEqual(2, len(self.store.batches()[0]['tasks']))
 
@@ -91,6 +92,37 @@ class StoreTests(unittest.TestCase):
             self.store.bind_order('second', 'provider-order', 'ready', 10, {})
         self.assertTrue(self.store.integrity())
 
+    def test_unknown_family_operation_is_not_replayed(self):
+        self.batch(count=1)
+        task = self.store.claim()['id']
+        self.assertFalse(self.store.begin_operation(task, 'family-create')['existing'])
+        with self.assertRaisesRegex(ValueError, 'operation_requires_readback'):
+            self.store.begin_operation(task, 'family-create')
+        self.store.finish_operation(task, 'family-create', {'ok': True})
+        self.assertTrue(self.store.begin_operation(task, 'family-create')['existing'])
+
+    def test_waiting_resume_reads_bound_order_and_rejects_ambiguity(self):
+        self.batch(count=1)
+        task = self.store.claim()
+        self.store.order_intent(task['id'], 'otpgmail', 'phone', 'pending-key', 'VND')
+        self.store.record_order('pending-key', 'pending', {}, 'original-order')
+        self.store.finish(task['id'], task['attempt_id'], 'waiting', reason='phone_order_pending')
+        self.store.continue_waiting(task['id'])
+        second = self.store.claim()
+        self.assertEqual(task['id'], second['id'])
+        self.assertEqual('original-order', self.store.orders(task['id'])[0]['provider_order_id'])
+        self.store.record_order('pending-key', 'unknown', {})
+        self.store.finish(task['id'], second['attempt_id'], 'waiting', reason='phone_order_pending')
+        with self.assertRaisesRegex(ValueError, 'order_readback_required'):
+            self.store.continue_waiting(task['id'])
+
+    def test_import_preserves_other_regions_and_never_converts(self):
+        self.store.account('fixture', 'fixture@example.test', 'synthetic', '', 'device-fixture')
+        self.store.account('fixture', 'fixture@example.test', '', 'JP', 'device-fixture')
+        self.assertEqual('JP', self.store.accounts()[0]['region'])
+        with self.assertRaisesRegex(ValueError, 'account_region_conflict'):
+            self.store.account('fixture', 'fixture@example.test', '', 'US', 'device-fixture')
+
     def test_family_groups_and_remainder_are_persistent(self):
         accounts = [f'account-{n}' for n in range(8)]
         with self.store.transaction() as db:
@@ -107,6 +139,21 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(sqlite3.IntegrityError):
             self.store.create_batch('duplicate-family-key', 'family', 8, {}, accounts)
         self.assertEqual(1, len(self.store.batches()))
+
+    def test_later_selection_completes_partial_family_without_replacing_tasks(self):
+        accounts = [f'fixture-{n}' for n in range(6)]
+        for account in accounts:
+            self.store.account(account, account+'@example.test', 'synthetic', 'US', account)
+        first = self.store.create_batch('family-first', 'family', 2, {'version': 1}, accounts[:2])
+        old = self.store.batches()[0]['tasks']
+        self.store.create_batch('family-second', 'family', 4, {'version': 2}, accounts[2:])
+        family = self.store.families()[0]
+        self.assertEqual(6, len(family['members']))
+        self.assertEqual(1, sum(m['role'] == 'organizer' for m in family['members']))
+        restored = next(b for b in self.store.batches() if b['id'] == first)
+        self.assertEqual([t['id'] for t in old], [t['id'] for t in restored['tasks']])
+        self.assertEqual(2, restored['counts']['queued'])
+        self.assertEqual({'version': 1}, restored['snapshot'])
 
 
 if __name__ == '__main__':

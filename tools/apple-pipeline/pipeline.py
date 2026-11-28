@@ -202,7 +202,7 @@ def validate(cfg):
     sms = cfg.get("sms", {})
     if (not sms.get("auto_purchase") and not sms.get("key")) or not re.fullmatch(r"[A-Z]{2}", sms.get("phonecc", "")):
         raise PipelineError("sms_credentials_and_country_required", "usage")
-    if sms["phonecc"] not in COUNTRIES:
+    if sms["phonecc"] not in COUNTRIES and not cfg.get("workbench_task"):
         raise PipelineError("unsupported_form_country", "usage")
     if sms.get("activation"):
         if not str(sms.get("phone", "")).isdigit() or not sms.get("expires_at"):
@@ -248,6 +248,13 @@ def request(url, body=None, headers=None, timeout=25):
 
 
 def sms_call(cfg, **params):
+    if cfg.get("provider") == "otpgmail":
+        from workbench_supply import provider_call, ResourceError
+        try:
+            return provider_call({"otpGmailKey": cfg["key"]}, action="smsAction", id=str(params.get("id", cfg["activation"])),
+                                 smsAction=params["action"], status=str(params.get("status", "")))
+        except ResourceError as error:
+            raise PipelineError(error.code) from None
     endpoint = cfg.get("api", "https://api.grizzlysms.com/stubs/handler_api.php")
     return request(endpoint + "?" + urllib.parse.urlencode({"api_key": cfg["key"], **params})).strip()
 
@@ -327,6 +334,8 @@ class Job:
                    APPLESERVICES_CREATE_INPUT=str(self.folder / "create-input.json"))
         _solver_name, _solver_key = resolve_captcha(self.cfg)
         if _solver_key: env["YESCAPTCHA_KEY"] = _solver_key
+        if self.cfg.get("otpgmail_key"):
+            env["APPLESERVICES_OTPGMAIL_KEY"] = self.cfg["otpgmail_key"]
         if self.cfg.get("browser_mode") == "local":
             env["YESCAPTCHA_API_BASE"] = "https://cn.yescaptcha.com"
         for key in list(env):
@@ -745,6 +754,7 @@ class Job:
                    "country": country,
                    "phonecc": sms["phonecc"], "activation": str(sms["activation"]), "hero-key": sms["key"],
                    "sms-api": sms.get("api", "https://api.grizzlysms.com/stubs/handler_api.php"),
+                   "sms-provider": sms.get("provider", ""),
                    "outdir": str(self.folder), **browser_input, "activation-expires-at": sms["expires_at"],
                    "sms-code-out": str(self.folder / "create-sms.txt"), "await-captcha": str(self.folder / "captcha.txt"),
                    "replacement-number-file": str(self.folder / "replacement-number.json"),
@@ -1550,6 +1560,11 @@ class Job:
             raise PipelineError("cancelled_requires_readback" if self.status.get("registration_started") else "cancelled_before_registration", "cancelled")
 
     def settle_number(self, force=False):
+        if self.cfg.get("workbench_task") and not force:
+            # SQLite owns these orders. A pre-submit failure keeps the same lease
+            # available for a safe retry instead of silently cancelling it here.
+            self.update(refund_deferred=True, settlement_reason="workbench_resource_retained")
+            return
         sms = self.cfg["sms"]
         # At expiry the only honest next step is a read-only probe; the policy is
         # applied afterwards, with the probe result in hand.
