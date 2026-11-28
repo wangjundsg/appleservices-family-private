@@ -112,6 +112,10 @@ func TestWorkbenchProfileFreezesBaselineAndRedactsKeys(t *testing.T) {
 	if backup["retention"] != float64(2) {
 		t.Fatal("retention must be two")
 	}
+	roundtrip, _ := json.Marshal(map[string]any{"profile": profile})
+	if response := workbenchRequest(t, s, "POST", "profile", string(roundtrip)); response.Code != 200 {
+		t.Fatalf("default profile roundtrip: %d %s", response.Code, response.Body.String())
+	}
 	registration["captcha_solver"] = "manual"
 	body, _ := json.Marshal(map[string]any{"profile": profile})
 	w = workbenchRequest(t, s, "POST", "profile", string(body))

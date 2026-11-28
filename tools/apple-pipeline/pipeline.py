@@ -346,6 +346,10 @@ class Job:
         password = urllib.parse.quote(str(proxy.get("proxyPassword", "")), safe="")
         auth = f"{user}:{password}@" if user else ""
         if local_proxy:
+            lease_auth = self.cfg.get("workbench_proxy_auth") if self.cfg.get("workbench_task") else None
+            if lease_auth:
+                parsed = urllib.parse.urlsplit(local_proxy)
+                local_proxy = parsed.scheme + "://" + urllib.parse.quote(lease_auth["username"], safe="") + ":" + urllib.parse.quote(lease_auth["password"], safe="") + "@" + parsed.netloc
             env.update(HTTP_PROXY=local_proxy, HTTPS_PROXY=local_proxy, NO_PROXY="localhost,127.0.0.1")
         elif local_proxy is None and self.cfg.get("egress_mode") != "direct":
             address = f"socks5://{auth}{proxy['host']}:{proxy['port']}"
@@ -740,6 +744,8 @@ class Job:
             browser_input = {"native-browser": True, "headed": True, "proxy": local_proxy}
             if local_proxy is not None and self.cfg.get("page_locale"):
                 browser_input["page-locale"] = self.cfg["page_locale"]
+            if local_proxy and self.cfg.get("workbench_task") and self.cfg.get("workbench_proxy_auth"):
+                browser_input.update({"proxy-user": self.cfg["workbench_proxy_auth"]["username"], "proxy-pass": self.cfg["workbench_proxy_auth"]["password"]})
             if local_proxy is None:
                 opened = self.forge("open", dirId=resource["dirId"], args=[
                     "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows",

@@ -91,13 +91,18 @@ func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
 			metadata["registrationTask"] = origin.JobID
 		}
 		var input struct {
-			Email       string `json:"email"`
-			Password    string `json:"password"`
-			Region      string `json:"account_country"`
-			BrowserMode string `json:"browser_mode"`
-			Egress      string `json:"egress_mode"`
-			Proxy       string `json:"local_browser_proxy"`
-			SMS         struct {
+			Email         string `json:"email"`
+			Password      string `json:"password"`
+			Region        string `json:"account_country"`
+			BrowserMode   string `json:"browser_mode"`
+			Egress        string `json:"egress_mode"`
+			Proxy         string `json:"local_browser_proxy"`
+			ProxySnapshot struct {
+				Name       string  `json:"name"`
+				Exit       string  `json:"observedExit"`
+				ObservedAt float64 `json:"observedAt"`
+			} `json:"workbench_proxy"`
+			SMS struct {
 				Phone      string `json:"phone"`
 				FullPhone  string `json:"full_phone"`
 				Country    string `json:"phonecc"`
@@ -114,6 +119,12 @@ func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
 			metadata["phoneOrder"], metadata["phoneProvider"] = input.SMS.Activation, input.SMS.Provider
 			metadata["browserMode"], metadata["registrationProxy"] = input.BrowserMode, input.Proxy
 			metadata["registrationEgress"] = input.Egress
+			if input.ProxySnapshot.Name != "" {
+				metadata["registrationProxy"] = input.ProxySnapshot.Name
+			}
+			if input.ProxySnapshot.Exit != "" {
+				metadata["observedExit"], metadata["proxyObservedAt"] = input.ProxySnapshot.Exit, input.ProxySnapshot.ObservedAt
+			}
 		}
 		if password == "" && s.mailBridgeReady(account) {
 			var credentials control.BridgeCredentials
@@ -139,6 +150,10 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.Path, "/api/workbench/")
+	if path == "proxies" || path == "subscriptions" || path == "subscriptions/remove" {
+		s.serveWorkbenchProxy(w, r, ctx, path)
+		return
+	}
 	var request map[string]any
 	switch {
 	case path == "profile" && r.Method == "GET":
@@ -181,10 +196,11 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 		request = map[string]any{"operation": "backup", "panelRoot": s.registerRoot()}
 	case path == "batches" && r.Method == "POST":
 		var body struct {
-			RequestKey string   `json:"requestKey"`
-			Kind       string   `json:"kind"`
-			Count      int      `json:"count"`
-			Accounts   []string `json:"accounts"`
+			RequestKey  string   `json:"requestKey"`
+			Kind        string   `json:"kind"`
+			Count       int      `json:"count"`
+			Accounts    []string `json:"accounts"`
+			ProxyNodeID *string  `json:"proxyNodeId"`
 		}
 		if !readJSON(w, r, &body) {
 			return
@@ -206,6 +222,9 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		request = map[string]any{"operation": "create_batch", "requestKey": body.RequestKey, "kind": body.Kind, "count": body.Count, "accounts": body.Accounts}
+		if body.ProxyNodeID != nil {
+			request["proxyNodeId"] = *body.ProxyNodeID
+		}
 	case path == "accounts" && r.Method == "GET":
 		if err := s.syncWorkbenchAccounts(ctx); err != nil {
 			workbenchError(w, err)
@@ -336,6 +355,10 @@ func (s *Server) maintainWorkbenchBackup(parent context.Context) {
 }
 
 func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
+	if task.Kind == "proxy_check" {
+		s.executeWorkbenchProxyCheck(ctx, task)
+		return
+	}
 	if task.Kind == "family" {
 		s.executeWorkbenchFamily(ctx, task)
 		return
@@ -457,5 +480,20 @@ func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
 				}
 			}
 		}
+	}
+}
+
+func (s *Server) executeWorkbenchProxyCheck(ctx context.Context, task workbenchTask) {
+	python := s.config.Python
+	if python == "" {
+		python = "python"
+	}
+	data, _ := json.Marshal(map[string]any{"task": task, "allowPurchase": false})
+	command := exec.Command(python, filepath.Join(s.config.RepoRoot, "tools", "apple-pipeline", "workbench_runner.py"), "--root", s.workbenchRoot(), "--panel-root", s.registerRoot())
+	command.Dir = s.config.RepoRoot
+	command.Stdin = bytes.NewReader(data)
+	configureProcess(command)
+	if err := command.Run(); err != nil {
+		s.finishWorkbench(ctx, task, "needs_review", "proxy_check", "proxy_check_interrupted", false)
 	}
 }

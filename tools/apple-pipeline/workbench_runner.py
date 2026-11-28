@@ -52,7 +52,8 @@ def build_manifest(task, seed, mail, phone, settings, panel_root, bridge, keys):
         'panel_bridge': bridge, 'account_country': 'US', 'registration_method': 'browser',
         'browser_mode': 'local', 'page_locale': registration['page_locale'], 'captcha_solver': 'yes',
         'yescaptcha_key': seed['captchaKey'], 'otpgmail_key': keys['otpgmail'],
-        'egress_mode': 'local', 'local_browser_proxy': registration['local_browser_proxy'], 'roxy': {},
+        'egress_mode': 'local', 'local_browser_proxy': task.get('runtime_proxy', registration['local_browser_proxy']), 'roxy': {},
+        'workbench_proxy': task.get('runtime_proxy_snapshot', {}), 'workbench_proxy_auth': task.get('runtime_proxy_auth'),
         'otpgmail_order_file': str(folder / 'otpgmail-order.json'),
         'sms': {'provider': phone['provider'], 'key': keys[phone['provider']],
                 'api': 'https://otpgmail.net/v1/phone' if phone['provider'] == 'otpgmail' else 'https://hero-sms.com/stubs/handler_api.php',
@@ -90,9 +91,13 @@ def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, exe
         # Only a proven pre-submit failure can resume the original registration.
         # Registered accounts always use the separate fresh activation entry.
         manifest['panel_bridge'] = bridge
+        if task.get('runtime_proxy'):
+            manifest.update(local_browser_proxy=task['runtime_proxy'], workbench_proxy_auth=task.get('runtime_proxy_auth'), workbench_proxy=task.get('runtime_proxy_snapshot', {}))
         pipeline.atomic(manifest_path, manifest)
         live_input = pipeline.read(folder / 'input.json')
         live_input['panel_bridge'] = bridge
+        if task.get('runtime_proxy'):
+            live_input.update(local_browser_proxy=task['runtime_proxy'], workbench_proxy_auth=task.get('runtime_proxy_auth'), workbench_proxy=task.get('runtime_proxy_snapshot', {}))
         pipeline.atomic(folder / 'input.json', live_input)
         action = 'resume'
     else:
@@ -134,16 +139,22 @@ def main():
     store = Store(args.root)
     task = request['task']
     try:
-        if request.get('allowPurchase') is not True:
+        if task['kind'] == 'create' and request.get('allowPurchase') is not True:
             raise ResourceError('purchase_disabled')
         with exclusive_file(store.root.parent / ('.' + store.root.name + '-runner.lock')):
-            run_create(store, task, request['seed'], args.panel_root, request['bridge'])
+            from workbench_proxy import task_proxy
+            with task_proxy(store, task) as (proxy, snapshot, auth):
+                if task['kind'] == 'proxy_check':
+                    store.finish(task['id'], task['attempt_id'], 'succeeded', 'proxy_check', 'proxy_exit_confirmed')
+                else:
+                    task.update(runtime_proxy=proxy, runtime_proxy_snapshot=snapshot, runtime_proxy_auth=auth)
+                    run_create(store, task, request['seed'], args.panel_root, request['bridge'])
     except Exception as error:
         reason = str(error)
         if not re.fullmatch(r'[a-zA-Z_0-9]{1,100}', reason):
             reason = 'workbench_execution_requires_readback'
         pending = reason in ('phone_order_pending', 'mailbox_order_pending')
-        harmless = reason in ('mailbox_stock_unavailable', 'number_unavailable_after_180_seconds', 'registration_baseline_not_configured')
+        harmless = reason in ('mailbox_stock_unavailable', 'number_unavailable_after_180_seconds', 'registration_baseline_not_configured', 'proxy_exit_check_failed', 'mihomo_unavailable', 'proxy_core_start_failed', 'proxy_core_start_timeout')
         state = 'waiting' if pending else 'failed' if harmless else 'needs_review'
         store.finish(task['id'], task['attempt_id'], state, 'resources', reason, harmless)
         return 3

@@ -92,6 +92,10 @@ CREATE TABLE IF NOT EXISTS proxy_nodes (
 CREATE TABLE IF NOT EXISTS proxy_leases (
  task_id TEXT PRIMARY KEY REFERENCES tasks(id), node_id TEXT REFERENCES proxy_nodes(id),
  snapshot TEXT NOT NULL, port INTEGER, released_at REAL);
+CREATE TABLE IF NOT EXISTS proxy_current (
+ subscription_id TEXT NOT NULL REFERENCES proxy_subscriptions(id),
+ node_id TEXT NOT NULL REFERENCES proxy_nodes(id), PRIMARY KEY(subscription_id,node_id));
+CREATE TABLE IF NOT EXISTS proxy_subscription_archives (id TEXT PRIMARY KEY REFERENCES proxy_subscriptions(id));
 CREATE UNIQUE INDEX IF NOT EXISTS exclusive_proxy_port ON proxy_leases(port)
  WHERE released_at IS NULL AND port IS NOT NULL;
 CREATE TABLE IF NOT EXISTS assets (

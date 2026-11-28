@@ -19,6 +19,7 @@ test('workbench six pages use real API contracts, credentials, ordered resources
       else if(req.url==='/api/workbench/batches')result=body?{id:'created-batch'}:[batch];
       else if(req.url==='/api/workbench/profile')result=body?Object.assign(profile,body.profile):profile;
       else if(req.url==='/api/workbench/families')result=[];
+      else if(req.url==='/api/workbench/proxies')result={coreAvailable:true,subscriptions:[{id:'subscription-fixture',name:'测试订阅',updated_at:1795881600}],nodes:[{id:'node-'+ 'a'.repeat(64),name:'测试节点',protocol:'trojan',subscription_id:'subscription-fixture',check:{ok:true,exit:'192.0.2.20',at:1795881600}}],leases:[]};
       else if(req.url==='/api/workbench/catalog')result=body.action==='mailboxOffers'?{offers:[{warehouse:2,priceVnd:1234,stock:8}]}:[
         {provider:'hero',service:'wx',id:'117',iso:'PT',name:'葡萄牙',price:.05,currency:'USD',stock:10},
         {provider:'hero',service:'wx',id:'187',iso:'US',name:'美国',price:.02,currency:'USD',stock:30}];
@@ -58,6 +59,13 @@ test('workbench six pages use real API contracts, credentials, ordered resources
     await page.getByRole('button',{name:'保存选择',exact:true}).click();
     const saved=calls.find(c=>c.body?.profile);assert.deepEqual(saved.body.profile.phoneCountries.map(c=>c.iso),['PT','US']);
     assert.equal(saved.body.profile.registration.captcha_solver,'yes');
+    await page.getByRole('link',{name:'代理池',exact:true}).click();
+    await page.locator('#proxyChoice').selectOption('node-'+'a'.repeat(64));
+    await page.getByRole('button',{name:'用于后续任务',exact:true}).click();
+    await page.getByRole('button',{name:'检测当前选择',exact:true}).click();
+    await page.waitForFunction(()=>location.hash==='#tasks');
+    assert.ok(calls.some(c=>c.body?.kind==='proxy_check'&&c.body.count===1));
+    assert.ok(calls.some(c=>c.body?.profile?.proxy?.nodeId==='node-'+'a'.repeat(64)));
     await page.getByRole('link',{name:'账户管理',exact:true}).click();
     const out=path.resolve(__dirname,'../../.cache/workbench-review');fs.mkdirSync(out,{recursive:true});
     await page.screenshot({path:path.join(out,'desktop.png'),fullPage:true});

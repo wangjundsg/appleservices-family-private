@@ -67,6 +67,11 @@ def pid_alive(pid):
 
 
 def require_workers_stopped(store):
+    with store.connection() as db:
+        leases = db.execute('SELECT snapshot FROM proxy_leases WHERE released_at IS NULL').fetchall()
+    for lease in leases:
+        if pid_alive(json.loads(lease['snapshot']).get('pid')):
+            raise ValueError('stop_proxy_workers_before_restore')
     for account in store.accounts():
         for name in ('runtime.json', 'control.json'):
             path = Path(account['device_dir']) / name

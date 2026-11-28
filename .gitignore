@@ -20,5 +20,6 @@ __pycache__/
 **/workbench.sqlite3*
 **/workbench-backups/
 **/workbench/assets/
+**/workbench/proxy-*/
 **/.workbench-*.lock
 **/.workbench-restore.json

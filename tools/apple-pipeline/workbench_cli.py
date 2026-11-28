@@ -36,6 +36,9 @@ def validate_profile(profile):
         raise ValueError('two_backup_generations_required')
     if not isinstance(profile.get('resources', {}), dict):
         raise ValueError('invalid_resources')
+    proxy = profile.get('proxy', {})
+    if not isinstance(proxy, dict) or (proxy.get('nodeId') and not re.fullmatch(r'node-[a-f0-9]{64}', proxy['nodeId'])):
+        raise ValueError('proxy_node_invalid')
     return profile
 
 
@@ -44,6 +47,7 @@ def public_profile(profile):
         return None
     resources = profile.get('resources', {})
     return {k: profile.get(k) for k in ('version', 'registration', 'phoneCountries', 'mailWarehouses', 'backup')} | {
+        'proxy': profile.get('proxy') or {},
         'resources': {'credentialFile': resources.get('credentialFile', ''),
                       'heroConfigured': bool(resources.get('heroKey')),
                       'otpgmailConfigured': bool(resources.get('otpGmailKey') or resources.get('credentialFile'))}}
@@ -51,6 +55,19 @@ def public_profile(profile):
 
 def dispatch(store, request):
     operation = request['operation']
+    if operation in ('proxies', 'save_subscription', 'subscription_private', 'archive_subscription'):
+        from workbench_proxy import catalog, save_subscription, archive_subscription
+        if operation == 'proxies':
+            return catalog(store)
+        if operation == 'save_subscription':
+            return save_subscription(store, request['name'], request['url'], request['nodes'], request.get('id'))
+        if operation == 'archive_subscription':
+            return archive_subscription(store, request['id'])
+        with store.connection() as db:
+            row = db.execute('SELECT url FROM proxy_subscriptions WHERE id=?', (request['id'],)).fetchone()
+            if row is None:
+                raise ValueError('subscription_not_found')
+            return dict(row)
     if operation in ('registry_read', 'registry_write', 'registry_migrate'):
         from workbench_registry import read_registry, write_registry, migrate_registry
         if operation == 'registry_read':
@@ -77,12 +94,25 @@ def dispatch(store, request):
         store.save_profile(validate_profile(profile))
         return public_profile(store.profile())
     if operation == 'create_batch':
+        with store.connection() as db:
+            existing = db.execute('SELECT snapshot FROM batches WHERE request_key=?', (request['requestKey'],)).fetchone()
+        if existing:
+            original = json.loads(existing['snapshot'])
+            if original.get('_proxy_request') != request.get('proxyNodeId'):
+                raise ValueError('idempotency_conflict')
+            return {'id': store.create_batch(request['requestKey'], request['kind'], request['count'], original, request.get('accounts'))}
         profile = store.profile()
         if profile is None:
             raise ValueError('profile_required')
         if request['kind'] == 'create' and not profile['phoneCountries']:
             raise ValueError('phone_countries_required')
-        return {'id': store.create_batch(request['requestKey'], request['kind'], request['count'], profile, request.get('accounts'))}
+        if 'proxyNodeId' in request:
+            if request['kind'] != 'proxy_check':
+                raise ValueError('proxy_override_only_check')
+            profile['proxy'] = {'nodeId': request['proxyNodeId']}
+            profile['_proxy_request'] = request['proxyNodeId']
+        from workbench_proxy import freeze_proxy
+        return {'id': store.create_batch(request['requestKey'], request['kind'], request['count'], freeze_proxy(store, profile), request.get('accounts'))}
     if operation == 'batches':
         batches = store.batches()
         for batch in batches:
