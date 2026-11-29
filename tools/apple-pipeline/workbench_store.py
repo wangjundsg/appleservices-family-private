@@ -310,8 +310,20 @@ class Store:
                 if request is not None and json.loads(row['receipt']).get('request') != request:
                     raise ValueError('order_intent_conflict')
                 return dict(row)
-            # Unresolved intents prohibit another purchase, including after restart.
-            if db.execute("SELECT 1 FROM orders WHERE task_id=? AND kind=? AND state NOT IN ('unavailable','cancelled')", (task, kind)).fetchone():
+            # A replacement is a new bounded round, never permission to skip an
+            # unresolved order. Every earlier round remains attached to this task.
+            replacement = (request or {}).get('replacement', 0)
+            if type(replacement) is not int or not 0 <= replacement <= 3 or (replacement and kind != 'phone'):
+                raise ValueError('replacement_limit')
+            previous = db.execute("SELECT * FROM orders WHERE task_id=? AND kind=? AND state NOT IN ('unavailable','cancelled')", (task, kind)).fetchall()
+            if replacement:
+                saved = [json.loads(r['receipt']).get('request', {}) for r in previous]
+                offer = (request or {}).get('offer', {})
+                if (len(previous) != replacement or {r.get('replacement', 0) for r in saved} != set(range(replacement))
+                        or any(r['state'] != 'ready' or r['provider'] != provider for r in previous)
+                        or any(r.get('iso') != request.get('iso') or any(r.get('offer', {}).get(k) != offer.get(k) for k in ('country','service')) for r in saved)):
+                    raise ValueError('existing_order_requires_readback')
+            elif previous:
                 raise ValueError('existing_order_requires_readback')
             key = identifier('order')
             db.execute('INSERT INTO orders(id,task_id,provider,kind,intent_key,state,currency,receipt) VALUES(?,?,?,?,?,?,?,?)',

@@ -45,8 +45,9 @@ class Acquisition:
             request['timeout_seconds'] = remaining
         return self.call(self.settings, **request)
 
-    def existing(self, kind):
-        rows = [row for row in self.store.orders(self.task, kind) if row['state'] not in ('unavailable', 'cancelled')]
+    def existing(self, kind, replacement=0):
+        rows = [row for row in self.store.orders(self.task, kind) if row['state'] not in ('unavailable', 'cancelled')
+                and json.loads(row['receipt']).get('request', {}).get('replacement', 0) == replacement]
         if len(rows) > 1:
             raise ResourceError('multiple_resource_orders_require_review')
         return rows[0] if rows else None
@@ -66,14 +67,16 @@ class Acquisition:
         row = self.intent('mail', 'otpgmail', 'VND', {'action': 'buyMailbox', 'warehouse': offer['warehouse']})
         return self.resolve(row)
 
-    def acquire_phone(self, selections):
-        row = self.existing('phone')
+    def acquire_phone(self, selections, *, replacement=0, deadline=None):
+        if type(replacement) is not int or not 0 <= replacement <= 3:
+            raise ResourceError('replacement_limit')
+        row = self.existing('phone', replacement)
         if row:
-            self.deadline = None
+            self.deadline = deadline
             return self.resolve(row)
         if not selections or len(selections) > 250:
             raise ResourceError('phone_countries_required')
-        deadline = self.clock() + 180
+        deadline = deadline if deadline is not None else self.clock() + 180
         self.deadline = deadline
         while self.clock() < deadline:
             # Selection order is user-owned; never globally sort countries.
@@ -86,7 +89,8 @@ class Acquisition:
                     if self.clock() >= deadline:
                         break
                     row = self.intent('phone', selection['provider'], offer['currency'],
-                                      {'action': 'buyPhone', 'offer': offer, 'iso': selection['iso']})
+                                      {'action': 'buyPhone', 'offer': offer, 'iso': selection['iso'],
+                                       **({'replacement': replacement} if replacement else {})})
                     try:
                         return self.resolve(row)
                     except ResourceError as error:
@@ -121,7 +125,7 @@ class Acquisition:
             # Hero offers no idempotency token: persist unknown before the request.
             self.store.record_order(row['intent_key'], 'unknown', saved.get('response', {}))
             try:
-                receipt = self.request(**{k: v for k, v in request.items() if k != 'iso'}, intent=row['intent_key'])
+                receipt = self.request(**{k: v for k, v in request.items() if k not in ('iso', 'replacement')}, intent=row['intent_key'])
             except ResourceError as error:
                 no_purchase = error.code in ('PHONE_PRICE_CHANGED', 'PHONE_PROVIDER_UNAVAILABLE', 'INSUFFICIENT_BALANCE') or (
                     error.code == 'OUT_OF_STOCK' and (row['provider'] == 'hero' or error.refunded))

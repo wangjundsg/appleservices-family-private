@@ -81,6 +81,40 @@ class RunnerTests(unittest.TestCase):
         self.assertFalse(row['retryable'])
         self.assertEqual(['buyMailbox','buyPhone'], self.paid)
 
+    def test_live_browser_replacement_uses_same_task_ledger_without_rebuying_mail(self):
+        import pipeline
+        replacements = 0
+        def provider(settings, **request):
+            nonlocal replacements
+            if request['action'] == 'buyPhone' and 'buyPhone' in self.paid:
+                replacements += 1
+                self.paid.append('replacement')
+                return {'id': 'replacement-order', 'service': {'code': 'apple'}, 'country': {'iso': 'AR'},
+                        'phoneNational': '5550101', 'phone': '+545550101', 'priceVnd': 100,
+                        'status': 'waiting', 'codes': [], 'expiresAt': time.time()+600}
+            return self.provider(settings, **request)
+        def execute(action, executor, input_file, **options):
+            cfg = json.loads(Path(input_file).read_text(encoding='utf-8'))
+            job = pipeline.Job(Path(input_file).parent, cfg, resource_replacer=options['resource_replacer'])
+            with patch.object(job, 'claim_number'):
+                with self.assertRaisesRegex(pipeline.PipelineError,'replacement_browser_closed'):
+                    job.replace_number(1,is_live=lambda:False)
+                self.assertEqual(0,replacements)
+                job.replace_number(1,is_live=lambda:True)
+                job.replace_number(1,is_live=lambda:True)
+            self.assertEqual('replacement-order', job.cfg['sms']['activation'])
+            self.assertEqual('AR', job.cfg['sms']['phonecc'])
+            self.assertEqual('fixture@gmail.com', job.cfg['email'])
+            self.assertEqual(self.seed['password'], job.cfg['password'])
+            job.status['account_created'] = True
+            with self.assertRaisesRegex(pipeline.PipelineError,'replacement_binding_invalid'):
+                options['resource_replacer'](job,2)
+            return {'status': 'needs_review', 'registration_started': True}
+        run_create(self.store, self.task, self.seed, self.root/'panel', self.bridge, call=provider, execute=execute)
+        self.assertEqual(1, replacements)
+        self.assertEqual(['buyMailbox', 'buyPhone', 'replacement'], self.paid)
+        self.assertEqual(3, len(self.store.orders(self.task['id'])))
+
     def test_safe_retry_reuses_identity_resources_and_original_executor(self):
         def failed(action, executor, input_file, **_):
             folder = Path(input_file).parent

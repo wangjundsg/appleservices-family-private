@@ -27,8 +27,8 @@
 | 读回核对 | `fillIfNeeded` / `selectIfNeeded` → 共享模块 | 已正确则跳过；填写后失焦、读回，不符仅纠正一次；持续不符立即停止 |
 | 提交前核对 | `create-account.cjs` 的 `ensureField` | 再检查姓名、生日、邮箱、密码、号码和地区，防止后续页面重绘覆盖 |
 | 提交按钮定位 | `create-account.cjs` 的 `clickContinue` | 只匹配主提交按钮，排除"换一张/新码" |
-| 邮件等待 | `flow-mechanics.emailCodeWindow` | 默认最多 10 分钟，拆成两段各 5 分钟以兼容读取器；不超过号码租期，绝不自动重发；有效租期内保留原任务等迟到验证码 |
-| 短信等待与换号 | `flow-mechanics.phoneCodeWindow`、`phoneMenuAction`、`onceAction` | 首次等待 5 分钟，菜单选择短信重发一次，再等 5 分钟；仍无新码时在同一会话打开换号表单，最多换一个同国家的新号码。到期停止，未知点击不重放。 |
+| 邮件等待 | `flow-mechanics.emailCodeWindow` | 本机 Chrome 等 3 分钟、重发一次、再等 3 分钟；Forge 保留两段各 5 分钟且不自动重发。均受租期限制；邮箱更换另受原执行入口权限约束。 |
+| 短信等待与换号 | `flow-mechanics.phoneCodeWindow`、`phoneMenuAction`、`onceAction` | 本机 Chrome 首次等 3 分钟，同一号码短信重发一次，再等 3 分钟；仍无新码时在同一会话确认换号表单，再获取同供应商、同国家的新号码。本机既有上限为换号 3 次（总计最多 4 个号码）；Forge 保留 5+5 分钟、最多换号一次。到期停止，未知点击不重放。 |
 
 **用字段读回、页面校验和提交回执验收；不能按“少于 60 秒”等耗时阈值推断 Apple 的拒绝原因或可信度。**
 
@@ -98,7 +98,7 @@ node tools/capture/create-account.cjs --version
 - 初次提交表单之前记录供应商旧码；只接受 `STATUS_OK` 六位新码。已提交过的验证码不再提交。供应商无法提供新旧消息标识时，相同数字保守视为旧码。
 - 重发、换号及验证码提交在私有任务目录先落操作记录。异常或重启不自动重放结果未知的动作；菜单不包含语音呼叫路径。支持当前英语、简繁中文和葡语文案，未识别的文案安全停止，不猜按钮位置。
 - 创建器通过 `--replacement-number-file` 接收私有 JSON，字段为 `previous_activation`、`activation`、`phone`（本地号码）、`phonecc`、`expires_at`，以及可选 `api`、`key`。必须匹配旧订单、同号码国家、不同号码、同供应商且租期有效。
-- Python 收到 `replacement_number_required` 后沿用原购号预算和供应商的持久化采购记录，最多两个号码；没有付费权限或预算不足则停止并显示需要处理。换号不会取消或退款旧号码。新号码租期同步到浏览器与父进程截止时间。
+- Python 收到 `replacement_number_required` 后，工作台任务通过统一 SQLite 采购入口按轮次持久化新订单，沿用同供应商、同国家，不重新购邮或注册；旧执行入口保留原预算策略。不得跨过 pending/unknown 订单另买，已知 pending 只读回原单。工作台换号采购最多等待 180 秒，浏览器交接窗口为 190 秒；浏览器退出则停止后续采购。没有付费权限不启动采购。换号不会取消或退款旧号码，新租期同步到浏览器与父进程截止时间。
 - 出口国家、页面语言和账号地区使用任务原有配置，号码区号独立；美国出口可以搭配葡萄牙号码。预检不能拿号码国家当作出口国家。
 - `--version` 的 `automaticResend` 分别报告邮件与短信策略。新任务首条 `executor-version` 的源码哈希必须对应部署版本；本地表单测试不代表 Apple 真实接受换号。
 

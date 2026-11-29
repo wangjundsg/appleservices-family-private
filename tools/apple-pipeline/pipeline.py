@@ -308,12 +308,13 @@ class Job:
         }
         return status
 
-    def __init__(self, folder, cfg, status=None, allow_purchase=False):
+    def __init__(self, folder, cfg, status=None, allow_purchase=False, resource_replacer=None):
         self.folder, self.cfg = Path(folder), cfg
         status = self.guard_schema(status)
         status = self.upgrade_status(status) if status else status
         self.method = cfg.get("registration_method") or cfg.get("registrationMethod") or "browser"
         self.allow_purchase = allow_purchase
+        self.resource_replacer = resource_replacer
         self.status = status or {"job_id": cfg["job_id"], "stage": "mailbox" if cfg.get("mail_purchase") else "create", "status": "queued",
                                  "attempts": {}, "account_created": False, "trust_verified": False}
 
@@ -461,7 +462,7 @@ class Job:
             return self.folder
         return self.folder / f"replacement-{kind}-{index}"
 
-    def replace_number(self, index=1):
+    def replace_number(self, index=1, is_live=None):
         folder = self.replacement_folder("number", index)
         handoff = folder / "replacement-number.json"
         if handoff.exists():
@@ -472,6 +473,18 @@ class Job:
             atomic(self.folder / "replacement-number.json", {**result, "replacement": index})
             return
         sms = self.cfg["sms"]
+        if self.resource_replacer is not None:
+            purchased = self.resource_replacer(self, index, is_live)
+            if str(purchased["activation"]) == str(sms["activation"]) or purchased["phonecc"] != sms["phonecc"]:
+                raise PipelineError("replacement_number_invalid", "needs_review")
+            self.cfg["sms"] = {**sms, **purchased}
+            atomic(self.folder / "input.json", self.cfg)
+            self.claim_number()
+            result = {**purchased, "previous_activation": str(sms["activation"]), "replacement": index}
+            atomic(handoff, result)
+            self.update(reason="replacement_number_ready", number_replacements=index)
+            atomic(self.folder / "replacement-number.json", result)
+            return
         if not sms.get("auto_purchase"):
             raise PipelineError("replacement_number_requires_input", "waiting_input")
         intent = folder / "replacement-number-intent.json"
@@ -689,7 +702,7 @@ class Job:
                             if state == "replacement_number_required":
                                 if code_mode or self.method != "browser":
                                     raise PipelineError("replacement_wrong_stage", "needs_review")
-                                self.replace_number(event.get("replacement", 1))
+                                self.replace_number(event.get("replacement", 1), is_live=lambda: child.poll() is None)
                                 end = time.monotonic() + max(1, timestamp(self.cfg["sms"]["expires_at"]) - time.time()) + 15
                             if state == "terms": self.update(stage="terms", status="running")
                             if state == "waiting_input":
@@ -765,6 +778,8 @@ class Job:
                    "sms-code-out": str(self.folder / "create-sms.txt"), "await-captcha": str(self.folder / "captcha.txt"),
                    "replacement-number-file": str(self.folder / "replacement-number.json"),
                    "replacement-email-file": str(self.folder / "replacement-email-ready.json")}
+            if self.resource_replacer is not None:
+                inp["replacement-number-timeout-ms"] = "190000"
             birthday = dt.date.fromisoformat(self.cfg.get("birthday", "1992-07-18"))
             inp.update({"first": self.cfg.get("first", "James"), "last": self.cfg.get("last", "Carter"),
                         "birth-month": f"{birthday.month:02d}", "birth-day": f"{birthday.day:02d}",
@@ -1674,7 +1689,7 @@ class Job:
                     refund_after=iso(time.time() + 130) if not refunded else None)
 
 
-def execute(action, job_id=None, input_file=None, allow_purchase=False):
+def execute(action, job_id=None, input_file=None, allow_purchase=False, resource_replacer=None):
     cfg = read(input_file) if input_file else None
     folder = job_path(cfg["job_id"] if cfg else job_id)
     if action == "status": return read(folder / "result.json")
@@ -1725,7 +1740,7 @@ def execute(action, job_id=None, input_file=None, allow_purchase=False):
             atomic(folder / "result.json", Job(folder, cfg).status)
             atomic(folder / "input.json", cfg)
             status = None
-        job = Job(folder, cfg, status, allow_purchase=allow_purchase)
+        job = Job(folder, cfg, status, allow_purchase=allow_purchase, resource_replacer=resource_replacer)
         if action == "cleanup":
             job.cleanup_browser()
         elif action == "refund":

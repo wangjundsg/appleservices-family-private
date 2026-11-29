@@ -24,8 +24,8 @@ def classify(receipt):
     return ('failed', True) if safe else ('needs_review', False)
 
 
-def build_manifest(task, seed, mail, phone, settings, panel_root, bridge, keys):
-    order, offer = phone['receipt'], phone['request'].get('offer', {})
+def phone_settings(phone, key):
+    order = phone['receipt']
     if phone['provider'] == 'hero':
         dial = str(order.get('countryPhoneCode', ''))
         number = str(order.get('phoneNumber', '')).lstrip('+')
@@ -40,6 +40,14 @@ def build_manifest(task, seed, mail, phone, settings, panel_root, bridge, keys):
         expiry = dt.datetime.fromtimestamp(order['expiresAt'], dt.timezone.utc).isoformat()
     if not national.isdigit() or not 5 <= len(national) <= 15:
         raise ResourceError('phone_receipt_number_invalid')
+    return {'provider': phone['provider'], 'key': key,
+            'api': 'https://otpgmail.net/v1/phone' if phone['provider'] == 'otpgmail' else 'https://hero-sms.com/stubs/handler_api.php',
+            'activation': phone['order_id'], 'phone': national, 'phonecc': phone['request']['iso'],
+            'full_phone': str(order.get('phone') or '+' + str(order.get('phoneNumber', '')).lstrip('+')),
+            'expires_at': expiry, 'can_get_another_sms': True}
+
+
+def build_manifest(task, seed, mail, phone, settings, panel_root, bridge, keys):
     job_id = seed['executor']
     folder = panel_root / job_id
     registration = task['snapshot']['registration']
@@ -55,11 +63,7 @@ def build_manifest(task, seed, mail, phone, settings, panel_root, bridge, keys):
         'egress_mode': 'local', 'local_browser_proxy': task.get('runtime_proxy', registration['local_browser_proxy']), 'roxy': {},
         'workbench_proxy': task.get('runtime_proxy_snapshot', {}), 'workbench_proxy_auth': task.get('runtime_proxy_auth'),
         'otpgmail_order_file': str(folder / 'otpgmail-order.json'),
-        'sms': {'provider': phone['provider'], 'key': keys[phone['provider']],
-                'api': 'https://otpgmail.net/v1/phone' if phone['provider'] == 'otpgmail' else 'https://hero-sms.com/stubs/handler_api.php',
-                'activation': phone['order_id'], 'phone': national, 'phonecc': phone['request']['iso'],
-                'full_phone': str(order.get('phone') or '+' + str(order.get('phoneNumber', '')).lstrip('+')),
-                'expires_at': expiry, 'can_get_another_sms': True},
+        'sms': phone_settings(phone, keys[phone['provider']]),
     }
 
 
@@ -120,7 +124,49 @@ def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, exe
     store.progress(task['id'], task['attempt_id'], 'create')
     pipeline.atomic(folder / 'panel.json', {'startedAt': dt.datetime.now(dt.timezone.utc).isoformat(), 'exitCode': None, 'imported': False})
     execute = execute or pipeline.execute
-    result = execute(action, seed['executor'], str(manifest_path) if action == 'run' else None, allow_purchase=False)
+    def replace_phone(job, index, is_live=None):
+        # Only the live browser's confirmed change-number form invokes this
+        # callback. All purchases still belong to the original SQLite task.
+        if (job.cfg.get('workbench_task') != task['id'] or job.cfg.get('job_id') != seed['executor']
+                or job.status.get('account_created') or type(index) is not int or not 1 <= index <= 3):
+            raise pipeline.PipelineError('replacement_binding_invalid', 'needs_review')
+        sms = job.cfg['sms']
+        previous = [row for row in store.orders(task['id'], 'phone')
+                    if row['provider_order_id'] == str(sms['activation']) and row['state'] == 'ready'
+                    and json.loads(row['receipt'])['request'].get('replacement', 0) == index-1]
+        if len(previous) != 1 or previous[0]['provider'] != sms['provider']:
+            raise pipeline.PipelineError('replacement_binding_invalid', 'needs_review')
+        request = json.loads(previous[0]['receipt'])['request']
+        selection = {'provider': sms['provider'], 'service': request['offer']['service'],
+                     'id': request['offer']['country'], 'iso': request['iso']}
+        if selection['iso'] != sms['phonecc']:
+            raise pipeline.PipelineError('replacement_binding_invalid', 'needs_review')
+        def live_call(settings, **request):
+            if is_live is None or not is_live():
+                raise ResourceError('replacement_browser_closed')
+            job.check_cancel()
+            return call(settings, **request)
+        store.progress(task['id'], task['attempt_id'], 'phone', 'replacement_number_acquiring')
+        acquisition = Acquisition(store, task['id'], profile['resources'], live_call)
+        deadline = time.monotonic() + 180
+        while True:
+            try:
+                phone = acquisition.acquire_phone([selection], replacement=index, deadline=deadline)
+                replacement = phone_settings(phone, sms['key'])
+                if is_live is None or not is_live():
+                    raise ResourceError('replacement_browser_closed')
+                if replacement['activation'] == sms['activation'] or replacement['phone'] == sms['phone']:
+                    raise ResourceError('replacement_number_invalid')
+                return replacement
+            except (ResourceError, ValueError) as error:
+                remaining = deadline-time.monotonic()
+                code = error.code if isinstance(error, ResourceError) else str(error)
+                if code == 'phone_order_pending' and remaining > 0:
+                    time.sleep(min(2, remaining))
+                    continue
+                raise pipeline.PipelineError(code, 'needs_review') from None
+    result = execute(action, seed['executor'], str(manifest_path) if action == 'run' else None,
+                     allow_purchase=False, resource_replacer=replace_phone)
     if result.get('status') == 'ready':
         # The older pipeline's handoff flag proves online activation, but does
         # not prove that this installation appears in Apple's device list.

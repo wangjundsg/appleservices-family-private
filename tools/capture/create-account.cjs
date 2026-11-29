@@ -457,7 +457,7 @@ async function replacePhone(page) {
       return (value.replacement || 1)===phoneReplacements+1 ? value : null;
     }
     catch { throw new Error("replacement_file_unreadable"); }
-  }, 60000, "replacement-number");
+  }, Math.min(190000,Math.max(60000,Number(arg("replacement-number-timeout-ms",60000))||60000)), "replacement-number");
   if (!response) throw new Error("replacement_number_unavailable");
   if (response.previous_activation !== activation || !/^\d{5,15}$/.test(response.phone) ||
       !/^[A-Za-z0-9_-]{1,100}$/.test(response.activation) || response.activation === activation ||

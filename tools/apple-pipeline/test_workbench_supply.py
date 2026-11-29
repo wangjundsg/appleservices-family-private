@@ -85,6 +85,41 @@ class SupplyTests(unittest.TestCase):
         self.assertEqual(['phoneOffers', 'buyPhone', 'readPhone'], [r['action'] for r in self.calls])
         self.assertEqual(1, len(self.store.orders(self.task)))
 
+    def test_replacement_round_keeps_old_order_and_reads_its_own_pending_order(self):
+        purchases = 0
+        def provider(r):
+            nonlocal purchases
+            if r['action'] == 'phoneOffers': return [self.offer('PT', 200)]
+            if r['action'] == 'buyPhone':
+                purchases += 1
+                self.assertNotIn('replacement', r)
+                return {**self.phone(status='waiting' if purchases == 1 else 'pending'),
+                        'id': 'order-' + str(purchases), 'phoneNational': '555010' + str(purchases)}
+            return {**self.phone(), 'id': 'order-2', 'phoneNational': '5550102'}
+        acquisition = self.acquisition(provider)
+        original = acquisition.acquire_phone([self.selection('PT')])
+        with self.assertRaisesRegex(ResourceError, 'phone_order_pending'):
+            acquisition.acquire_phone([self.selection('PT')], replacement=1)
+        with self.assertRaisesRegex(ValueError, 'existing_order_requires_readback'):
+            acquisition.acquire_phone([self.selection('PT')], replacement=2)
+        self.assertEqual(2, purchases)
+        replacement = acquisition.acquire_phone([self.selection('PT')], replacement=1)
+        self.assertEqual('order-1', original['order_id'])
+        self.assertEqual('order-2', replacement['order_id'])
+        self.assertEqual(2, purchases)
+        self.assertEqual(2, len(self.store.orders(self.task)))
+        self.assertEqual('readPhone', self.calls[-1]['action'])
+
+    def test_replacement_cannot_skip_round_or_change_country_or_exceed_limit(self):
+        acquisition = self.acquisition(lambda r: [self.offer(r['country'],200)] if r['action']=='phoneOffers' else self.phone())
+        acquisition.acquire_phone([self.selection('PT')])
+        for index,country in [(2,'PT'),(1,'US')]:
+            with self.assertRaisesRegex(ValueError,'existing_order_requires_readback'):
+                acquisition.acquire_phone([self.selection(country)], replacement=index)
+        with self.assertRaisesRegex(ResourceError,'replacement_limit'):
+            acquisition.acquire_phone([self.selection('PT')], replacement=4)
+        self.assertEqual(1, sum(r['action']=='buyPhone' for r in self.calls))
+
     def test_unknown_otpgmail_recovery_reuses_identical_intent(self):
         first = True
         def provider(r):

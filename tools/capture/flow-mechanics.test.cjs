@@ -427,6 +427,15 @@ test("C: no-code timeout never invokes a throwing resend callback", async () => 
 
 // ---- E: one phone resend, then one replacement request -------------------
 
+test('E: local phone policy waits three minutes, resends once, then replaces after three more',async()=>{
+  const clock=fakeClock(),windows=[];let resends=0;
+  const result=await mech.phoneCodeWindow({now:clock.now,firstMs:180000,secondMs:180000,
+    waitCode:async ms=>{windows.push(ms);await clock.sleep(ms);return null;},
+    resend:async()=>{resends++;assert.equal(clock.now(),180000);return {asked:true,ok:true};}});
+  assert.deepEqual(windows,[180000,180000]);assert.equal(resends,1);
+  assert.equal(result.waitedMs,360000);assert.equal(result.replace,true);
+});
+
 test("E: phone codes get two five-minute windows with exactly one resend", async () => {
   const clock = fakeClock();
   const windows = [];
