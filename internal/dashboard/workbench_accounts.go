@@ -184,7 +184,7 @@ func (s *Server) executeWorkbenchFamily(ctx context.Context, task workbenchTask)
 			if err := s.ensureWorkbenchUSSubscription(ctx, task, account, plan["existing"] == true); err != nil {
 				state := "needs_review"
 				switch err.Error() {
-				case "gift_pool_empty", "subscription_billing_required", "subscription_auth_required", "subscription_disabled", "subscription_balance_insufficient", "family_account_not_activated", "family_preflight_required", "family_not_eligible", "family_existing_membership":
+				case "subscription_balance_unconfirmed", "gift_pool_empty", "subscription_billing_required", "subscription_auth_required", "subscription_disabled", "subscription_balance_insufficient", "family_account_not_activated", "family_preflight_required", "family_not_eligible", "family_existing_membership":
 					state = "waiting"
 				}
 				s.finishWorkbench(ctx, task, state, "subscription", err.Error(), false)

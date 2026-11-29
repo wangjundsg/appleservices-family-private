@@ -163,7 +163,7 @@ func (s *Server) ensureWorkbenchUSSubscription(ctx context.Context, task workben
 		}
 		check, _ := entry["check"].(map[string]any)
 		balance, known := check["balance_minor"].(float64)
-		if !known {
+		if !known || check["balance_known"] != true {
 			return errors.New("subscription_balance_unconfirmed")
 		}
 		if missing, ok := check["missing_billing_fields"].([]any); ok && len(missing) > 0 {

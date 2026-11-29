@@ -48,7 +48,23 @@ func (skillPythonTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	for k, v := range req.Header {
 		headers[k] = strings.Join(v, ", ")
 	}
-	input, err := json.Marshal(map[string]any{"method": req.Method, "url": req.URL.String(), "headers": headers, "body": body})
+	message := map[string]any{"method": req.Method, "url": req.URL.String(), "headers": headers, "body": body}
+	if os.Getenv("APPLESERVICES_ACTIVATION_IPV4") == "1" {
+		hosts := []string{req.URL.Hostname()}
+		if req.URL.Hostname() == "auth.itunes.apple.com" && strings.HasPrefix(req.URL.Path, "/auth/v1/native") {
+			hosts = append(hosts, "init.itunes.apple.com", "buy.itunes.apple.com")
+		}
+		pinned := map[string]string{}
+		for _, host := range hosts {
+			addresses, err := storeIPv4(req.Context(), host)
+			if err != nil {
+				return nil, err
+			}
+			pinned[host] = addresses[0].String()
+		}
+		message["direct_ipv4"] = pinned
+	}
+	input, err := json.Marshal(message)
 	if err != nil {
 		return nil, errors.New("cannot encode private request")
 	}
@@ -85,6 +101,7 @@ func skillHTTPTransport() http.RoundTripper {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	configureStoreTransport(transport)
 	if os.Getenv("APPLESERVICES_SKILL_REFERENCE_WIRE") == "1" {
 		transport.TLSClientConfig = &tls.Config{
 			MinVersion:       tls.VersionTLS12,
@@ -97,6 +114,7 @@ func skillHTTPTransport() http.RoundTripper {
 func skillMatchedHTTPTransport() http.RoundTripper {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	configureStoreTransport(transport)
 	// Keep the established Store TLS fingerprint together with the matched
 	// endpoint and exact signed XML wire instead of splitting them across
 	// process-global diagnostic switches.
@@ -191,7 +209,7 @@ func authenticateSignedSkillStoreMode(ctx context.Context, appleID, password str
 		bag.AuthEndpoint = u.String()
 	}
 	fmt.Printf("Apple bag Store endpoint: %s\n", safeEndpointLabel(u))
-	signer, err := sap.NewSigner(ctx, sap.Config{SetupURL: bag.SetupURL, CertificateURL: bag.CertificateURL, Version: bag.Version, HardwareID: hardware})
+	signer, err := sap.NewSigner(ctx, sap.Config{SetupURL: bag.SetupURL, CertificateURL: bag.CertificateURL, Version: bag.Version, HardwareID: hardware, Transport: transport})
 	if err != nil {
 		client.CloseIdleConnections()
 		return nil, &StorageError{Stage: "purchase-store-sap"}

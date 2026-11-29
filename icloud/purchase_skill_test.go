@@ -3,14 +3,38 @@ package icloud
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
 
 	"howett.net/plist"
 )
+
+func TestSkillStoreChildUsesIPv4WithoutProxy(t *testing.T) {
+	t.Setenv("APPLESERVICES_ACTIVATION_IPV4", "1")
+	t.Setenv("APPLESERVICES_SKILL_HTTP_PYTHON", "")
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	storeDNSCache.Store("buy.itunes.apple.com", []netip.Addr{netip.MustParseAddr("17.1.2.3")})
+	t.Cleanup(func() { storeDNSCache.Delete("buy.itunes.apple.com") })
+	var networkUsed string
+	http.DefaultTransport = &http.Transport{DialContext: func(_ context.Context, network, _ string) (net.Conn, error) {
+		networkUsed = network
+		return nil, errors.New("fixture dial stopped")
+	}}
+	for _, transport := range []http.RoundTripper{skillHTTPTransport(), skillMatchedHTTPTransport()} {
+		tr := transport.(*http.Transport)
+		_, _ = tr.DialContext(context.Background(), "tcp", "buy.itunes.apple.com:443")
+		if networkUsed != "tcp4" || tr.Proxy != nil {
+			t.Fatal("Store child lost direct IPv4 routing")
+		}
+	}
+}
 
 func TestSignedSkillStoreSignsEachChallengeBodyAndStopsOnApplicationHTTP(t *testing.T) {
 	for _, status := range []int{400, 406, 429} {

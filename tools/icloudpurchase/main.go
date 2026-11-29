@@ -291,7 +291,7 @@ func run() (runError error) {
 			if *balanceCheck {
 				return nil
 			}
-			if check.BalanceMinor < target.PriceMinor || len(check.MissingFields) != 0 {
+			if !check.BalanceKnown || check.BalanceMinor < target.PriceMinor || len(check.MissingFields) != 0 {
 				return fmt.Errorf("verified US account credit or billing readiness insufficient")
 			}
 		}

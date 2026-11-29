@@ -22,6 +22,7 @@ type GiftCardCheck struct {
 	Country       string   `json:"country"`
 	Currency      string   `json:"currency"`
 	BalanceMinor  int64    `json:"balance_minor"`
+	BalanceKnown  bool     `json:"balance_known"`
 	MissingFields []string `json:"missing_billing_fields,omitempty"`
 }
 
@@ -90,7 +91,11 @@ func (s *StoreCommerceSession) giftRequest(ctx context.Context, endpoint string,
 	}
 	req.Header.Set("User-Agent", storeMacUserAgent)
 	if bag {
-		req.Header.Set("X-Apple-Store-Front", s.identity.StoreFront)
+		// The native authentication response selects client 34, whose bag omits
+		// media-account GraphQL/redemption routes. Request the account-commerce
+		// catalog (client 29) while preserving the authenticated country/language.
+		// This is only a read-only bag header; the account storefront is unchanged.
+		req.Header.Set("X-Apple-Store-Front", strings.Split(s.identity.StoreFront, ",")[0]+",29")
 	} else {
 		s.identity.setHeaders(req)
 		req.Header.Set("Content-Type", "application/json")
@@ -167,9 +172,8 @@ func (a *GiftCardAttempt) readAccount(ctx context.Context) (GiftCardCheck, error
 	if country != "US" && country != "USA" && country != "UNITED STATES" {
 		return check, giftFailure("account-country")
 	}
-	var ok bool
-	check.BalanceMinor, ok = giftUSDMinor(response.Data.Payments.Balance)
-	if !ok {
+	check.BalanceMinor, check.BalanceKnown = giftUSDMinor(response.Data.Payments.Balance)
+	if !check.BalanceKnown && strings.TrimSpace(response.Data.Payments.Balance) != "" {
 		return check, giftFailure("balance-format")
 	}
 	// Existing values stay on Apple. No update request is made. These are only
@@ -216,6 +220,9 @@ func (s *StoreCommerceSession) PrepareGiftCard(ctx context.Context, appleID, cou
 	if err != nil {
 		return nil, err
 	}
+	if !a.check.BalanceKnown {
+		return nil, giftFailure("balance-unconfirmed")
+	}
 	data, err := s.giftRequest(ctx, endpoints["codeDetails"], map[string]string{"code": code, "requestType": "PreRedeem"}, false)
 	if err != nil {
 		return nil, err
@@ -244,7 +251,7 @@ func (a *GiftCardAttempt) Check() GiftCardCheck {
 // Submit never follows replay, national-ID, terms, or payment dialogs. Such
 // responses need their own verified continuation before resuming this flow.
 func (a *GiftCardAttempt) Submit(ctx context.Context) (*GiftCardResult, error) {
-	if a == nil || a.session == nil || len(a.check.MissingFields) != 0 {
+	if a == nil || a.session == nil || len(a.check.MissingFields) != 0 || !a.check.BalanceKnown {
 		return nil, giftFailure("billing-profile-required")
 	}
 	if !a.submitted.CompareAndSwap(false, true) {
@@ -262,7 +269,7 @@ func (a *GiftCardAttempt) Submit(ctx context.Context) (*GiftCardResult, error) {
 	verifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 	defer cancel()
 	after, readErr := a.readAccount(verifyCtx)
-	if readErr == nil {
+	if readErr == nil && after.BalanceKnown {
 		result.BalanceMinor = after.BalanceMinor
 	}
 	if submitErr != nil {
@@ -286,7 +293,7 @@ func (a *GiftCardAttempt) Submit(ctx context.Context) (*GiftCardResult, error) {
 	}
 	credit, creditOK := giftUSDMinor(receipt.Redeemed.Money)
 	total, totalOK := giftUSDMinor(receipt.Total.Money)
-	if readErr != nil || !creditOK || !totalOK || credit <= 0 || total != after.BalanceMinor || after.BalanceMinor-a.check.BalanceMinor != credit {
+	if readErr != nil || !after.BalanceKnown || !creditOK || !totalOK || credit <= 0 || total != after.BalanceMinor || after.BalanceMinor-a.check.BalanceMinor != credit {
 		return result, giftFailure("credit-not-verified")
 	}
 	result.State, result.CreditMinor = "credited", credit

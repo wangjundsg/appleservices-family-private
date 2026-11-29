@@ -60,7 +60,7 @@ func NewSigner(ctx context.Context, config Config) (ActionSigner, error) {
 		return nil, fmt.Errorf("initialize Apple SAP session: %w", err)
 	}
 
-	protocol := setupProtocol{client: &http.Client{Timeout: 30 * time.Second}}
+	protocol := setupProtocol{client: &http.Client{Transport: config.Transport, Timeout: 30 * time.Second}}
 
 	certificate, err := protocol.certificate(ctx, config.CertificateURL)
 	if err != nil {

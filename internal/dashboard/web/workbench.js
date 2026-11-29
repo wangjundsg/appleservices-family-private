@@ -19,7 +19,7 @@ $('pageSize').value=String(accountSize);
 let pendingBatch=null;
 try{pendingBatch=JSON.parse(sessionStorage.getItem('workbench-pending-batch')||'null');}catch{}
 const selected=new Set(),codes=new Map(),expandedBatches=new Map();
-const continuable=new Set(['gift_pool_empty','subscription_billing_required','subscription_auth_required','subscription_disabled','subscription_balance_insufficient','family_account_not_activated','family_preflight_required','family_not_eligible','family_existing_membership','phone_order_pending','mailbox_order_pending','family_organizer_not_ready','subscription_payment_required','us_gift_card_and_subscription_verification_required','account_region_requires_verification','account_password_required']);
+const continuable=new Set(['subscription_balance_unconfirmed','gift_pool_empty','subscription_billing_required','subscription_auth_required','subscription_disabled','subscription_balance_insufficient','family_account_not_activated','family_preflight_required','family_not_eligible','family_existing_membership','phone_order_pending','mailbox_order_pending','family_organizer_not_ready','subscription_payment_required','us_gift_card_and_subscription_verification_required','account_region_requires_verification','account_password_required']);
 function node(tag,text,className){const e=document.createElement(tag);if(text!==undefined)e.textContent=text;if(className)e.className=className;return e;}
 function message(text){$('notice').textContent=text;$('notice').hidden=!text;}
 function reason(value){return reasons[value]||value||'—';}

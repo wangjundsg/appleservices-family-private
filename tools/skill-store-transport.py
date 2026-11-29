@@ -1,6 +1,9 @@
 """Direct HTTPS transport for the purchase skill; payloads stay on private pipes."""
 import base64
 import json
+import os
+import socket
+import ipaddress
 from pathlib import Path
 import plistlib
 import re
@@ -9,6 +12,7 @@ from html import escape
 from urllib.parse import urlsplit
 
 import requests
+import urllib3.util.connection
 
 
 PROXY_MARKER = Path(__file__).resolve().parents[1] / ".cache" / "store-proxy-10808.enabled"
@@ -16,6 +20,11 @@ PROXY_MARKER = Path(__file__).resolve().parents[1] / ".cache" / "store-proxy-108
 
 def configure_transport(session):
     session.trust_env = False
+    if os.environ.get('APPLESERVICES_ACTIVATION_IPV4') == '1':
+        # This helper is a short-lived child, never the browser or global OS.
+        urllib3.util.connection.allowed_gai_family = lambda: socket.AF_INET
+        session.proxies.clear()
+        return
     if PROXY_MARKER.is_file():
         proxy = "http://127.0.0.1:10808"
         session.proxies.update({"http": proxy, "https": proxy})
@@ -23,9 +32,11 @@ def configure_transport(session):
 
 def main():
     message = json.load(sys.stdin)
+    if os.environ.get('APPLESERVICES_ACTIVATION_IPV4') == '1':
+        pin_direct_addresses(message.get('direct_ipv4', {}))
     endpoint = urlsplit(message["url"])
     allowed = endpoint.hostname in {
-        "init.itunes.apple.com", "auth.itunes.apple.com",
+        "fpinit.itunes.apple.com", "s.mzstatic.com", "init.itunes.apple.com", "auth.itunes.apple.com",
         "buy.itunes.apple.com", "speedysub.itunes.apple.com"
     } or re.fullmatch(r"p[0-9]+-buy\.itunes\.apple\.com", endpoint.hostname or "")
     if endpoint.scheme != "https" or not allowed or endpoint.username or endpoint.fragment:
@@ -96,6 +107,22 @@ def main():
             "body": base64.b64encode(b"".join(parts)).decode("ascii"),
         }, sys.stdout)
     session.close()
+
+
+def pin_direct_addresses(addresses):
+    if not addresses:
+        raise ValueError('real IPv4 mapping missing')
+    for host, value in addresses.items():
+        allowed = host in {'fpinit.itunes.apple.com', 's.mzstatic.com', 'init.itunes.apple.com', 'auth.itunes.apple.com', 'buy.itunes.apple.com', 'speedysub.itunes.apple.com'} or re.fullmatch(r'p[0-9]+-buy\.itunes\.apple\.com', host)
+        address = ipaddress.ip_address(value)
+        if not allowed or address.version != 4 or not address.is_global or address in ipaddress.ip_network('198.18.0.0/15'):
+            raise ValueError('invalid Store IPv4 mapping')
+    original = socket.getaddrinfo
+    def resolve(host, port, family=0, type=0, proto=0, flags=0):
+        if host not in addresses:
+            raise ValueError('unpinned Store hostname')
+        return original(addresses[host], port, socket.AF_INET, type, proto, flags)
+    socket.getaddrinfo = resolve
 
 
 if __name__ == "__main__":

@@ -24,6 +24,7 @@ type giftFixture struct {
 	redirect                                      bool
 	badEndpoint                                   bool
 	unchangedBalance                              bool
+	emptyBalance                                  bool
 }
 
 func newGiftFixture() *giftFixture {
@@ -41,6 +42,9 @@ func (f *giftFixture) session(t *testing.T) *StoreCommerceSession {
 		f.requests = append(f.requests, req.URL.Path)
 		status, body := 200, ""
 		if req.URL.Host == "init.itunes.apple.com" {
+			if !strings.HasSuffix(req.Header.Get("X-Apple-Store-Front"), ",29") {
+				t.Fatal("native catalog omits account-commerce routes")
+			}
 			if req.Header.Get("X-Token") != "" {
 				t.Fatal("sent credentials to public bag")
 			}
@@ -66,6 +70,9 @@ func (f *giftFixture) session(t *testing.T) *StoreCommerceSession {
 			case "/account/v1/summary/graphql":
 				f.summaryReads++
 				balance := "$0.00"
+				if f.emptyBalance {
+					balance = ""
+				}
 				if f.redemptions > 0 && !f.unchangedBalance {
 					balance = "$1.00"
 				}
@@ -225,5 +232,18 @@ func TestGiftMoneyRequiresExplicitCurrencyAndCents(t *testing.T) {
 	}
 	if n, ok := giftUSDMinor("US$\u00a01.00"); !ok || n != 100 {
 		t.Fatal("USD cents lost")
+	}
+}
+
+func TestUSBalanceUnknownIsNotZeroOrRedemptionPermission(t *testing.T) {
+	f := newGiftFixture()
+	f.emptyBalance = true
+	f.billing = `{"fullName":"Test Owner"}`
+	check, err := f.session(t).ReadUSAccountCredit(context.Background(), f.account)
+	if err != nil || check.BalanceKnown || len(check.MissingFields) != 2 {
+		t.Fatal("missing balance was guessed or incomplete profile hidden")
+	}
+	if _, err := f.session(t).PrepareGiftCard(context.Background(), f.account, "US", testGiftCode); err == nil || f.redemptions != 0 {
+		t.Fatal("unknown balance allowed redemption")
 	}
 }
