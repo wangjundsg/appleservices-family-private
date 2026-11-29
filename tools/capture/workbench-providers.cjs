@@ -77,9 +77,12 @@ class Providers {
         price:c.priceVnd,currency:'VND',stock:c.stock,lowStock:c.lowStock===true}));
     }
     if (provider!=='hero') throw fail('provider_not_supported');
-    const countries=await this.hero('getCountries'), prices=await this.hero('getPrices',{service:'wx'});
+    const catalog=await this.hero('getCountries'), prices=await this.hero('getPrices',{service:'wx'});
+    const countries=Array.isArray(catalog)?catalog:
+      catalog && typeof catalog==='object'?Object.values(catalog):null;
     const index=countryIndex();
-    if (!Array.isArray(countries) || !prices || typeof prices!=='object') throw fail('provider_response_invalid');
+    if (!countries || countries.some(c=>!c || !safeID(String(c.id)) || typeof c.eng!=='string') ||
+        !prices || typeof prices!=='object' || Array.isArray(prices)) throw fail('provider_response_invalid');
     return countries.filter(c=>Number(c.visible)===1).map(c=>{
       const quote=prices[String(c.id)]?.wx;
       return {provider,service:'wx',id:String(c.id),iso:index.get(String(c.eng).toLowerCase()) || null,
@@ -149,6 +152,16 @@ class Providers {
   async mailboxOffers() {
     return inspect({credentialFile:this.settings.credentialFile,fetchImpl:this.fetch,keyLoader:()=>this.key('otpgmail')});
   }
+  async displayRate() {
+    const source='https://otpgmail.net/api/rate';
+    const {response,text}=await this.request(source,{timeoutMs:8000,headers:{Accept:'application/json'}});
+    let value;try{value=JSON.parse(text);}catch{throw fail('display_rate_unavailable');}
+    const {vndPerUsd,updatedAt}=value?.data || {};
+    if(!response.ok || value?.success!==true || !Number.isFinite(vndPerUsd) || vndPerUsd<=0 ||
+       !Number.isSafeInteger(updatedAt) || updatedAt>Date.now()/1000+300 || Date.now()/1000-updatedAt>48*3600)
+      throw fail('display_rate_unavailable');
+    return {vndPerUsd,updatedAt,source};
+  }
   async buyMailbox(warehouse,intent) {
     if (!Number.isSafeInteger(warehouse) || warehouse<1 || !safeID(intent)) throw fail('provider_selection_invalid');
     return this.otp('orders',{intent,body:{service:'wx',domain:'gmail.com',warehouse,quantity:1}});
@@ -165,6 +178,7 @@ async function dispatch(input, options) {
     case 'smsAction':return provider.smsAction(input.id,input.smsAction,String(input.status || ''));
     case 'credentials':return {key:provider.key(input.provider)};
     case 'mailboxOffers':return provider.mailboxOffers();
+    case 'displayRate':return provider.displayRate();
     case 'buyMailbox':return provider.buyMailbox(input.warehouse,input.intent);
     case 'readMailbox':return provider.otp('orders/'+input.id);
     default:throw fail('provider_action_invalid');

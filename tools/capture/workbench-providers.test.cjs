@@ -4,10 +4,36 @@ const {Providers,countryIndex}=require('./workbench-providers.cjs');
 const reply=(data,status=200)=>({ok:status===200,status,text:async()=>JSON.stringify(data)});
 const otp=data=>reply({success:true,data});
 
+test('display rate uses the official public reference without provider credentials',async()=>{
+  const updatedAt=Math.floor(Date.now()/1000);
+  const adapter=new Providers({},{fetchImpl:async(url,options)=>{
+    assert.equal(url,'https://otpgmail.net/api/rate');
+    assert.equal(options.headers.Authorization,undefined);
+    return otp({vndPerUsd:26310,updatedAt});
+  }});
+  assert.deepEqual(await adapter.displayRate(),{vndPerUsd:26310,updatedAt,source:'https://otpgmail.net/api/rate'});
+  for(const value of [{vndPerUsd:0,updatedAt},{vndPerUsd:26310,updatedAt:1}]){
+    const invalid=new Providers({},{fetchImpl:async()=>otp(value)});
+    await assert.rejects(()=>invalid.displayRate(),e=>e.code==='display_rate_unavailable');
+  }
+});
+
 test('country names map beyond the former country whitelist',()=>{
   const index=countryIndex();
   assert.equal(index.get('argentina'),'AR');assert.equal(index.get('usa'),'US');
   assert.equal(index.get('new zealand'),'NZ');
+});
+test('Hero country catalog accepts ID-keyed responses as well as arrays',async()=>{
+  const countries=[{id:187,eng:'USA',chn:'美国',visible:1},{id:117,eng:'Portugal',visible:1}];
+  for(const catalog of [countries,Object.fromEntries(countries.map(c=>[c.id,c]))]){
+    const adapter=new Providers({heroKey:'fixture-key'},{fetchImpl:async url=>
+      new URL(url).searchParams.get('action')==='getCountries'?reply(catalog):reply({'187':{wx:{cost:0.12,count:7}}})});
+    const result=await adapter.countries('hero');
+    assert.equal(result.find(c=>c.id==='187').price,0.12);
+    assert.equal(result.find(c=>c.id==='187').stock,7);
+    assert.equal(result.find(c=>c.id==='187').iso,'US');
+    assert.equal(result.find(c=>c.id==='117').price,null);
+  }
 });
 test('OTPGmail phone service is resolved from phone catalog, not inbox service',async()=>{
   const paths=[];

@@ -4,6 +4,7 @@ const {chromium}=require('../../.tools/js/node_modules/playwright-core');
 
 test('workbench six pages use real API contracts, credentials, ordered resources and responsive layout',async()=>{
   const web=path.join(__dirname,'web'), calls=[];
+  let failHero=false,failRate=false,heroGate=null,onHeroRequest=()=>{};
   const profile={version:1,registration:{browser_mode:'local',account_country:'US',captcha_solver:'yes',page_locale:'en-US',egress_mode:'local',local_browser_proxy:'http://127.0.0.1:7890'},resources:{heroConfigured:true,otpgmailConfigured:true,credentialFile:'fixture.dpapi'},phoneCountries:[],mailWarehouses:[],backup:{retention:2,intervalMinutes:60}};
   const accounts=[{id:'fixture',email:'sample@example.test',password:'Synthetic1!password',region:'US',created_at:1795881600,device_dir:'fixture/device',metadata:{name:'Mac · 示例设备',browserMode:'local',registrationProxy:'http://127.0.0.1:7890',phone:'+15550100100'},activated:true,status:{running:true,authenticated:true}}];
   const batch={id:'fixture-batch',kind:'create',created_at:1795881600,counts:{queued:1,running:0,succeeded:1,failed:0,needs_review:1,waiting:0,stopped:0},tasks:[
@@ -14,6 +15,7 @@ test('workbench six pages use real API contracts, credentials, ordered resources
     if(req.url.startsWith('/api/')){
       assert.equal(req.headers['x-app-token'],'fixture-token');let text='';for await(const chunk of req)text+=chunk;
       const body=text?JSON.parse(text):null;calls.push({url:req.url,body});res.setHeader('Content-Type','application/json');
+      if(body?.action==='countries'&&body.provider==='hero'&&heroGate){onHeroRequest();await heroGate;}
       let result={};
       if(req.url==='/api/workbench/accounts')result=accounts;
       else if(req.url==='/api/workbench/batches')result=body?{id:'created-batch'}:[batch];
@@ -21,6 +23,9 @@ test('workbench six pages use real API contracts, credentials, ordered resources
       else if(req.url==='/api/workbench/families')result=[];
       else if(req.url.startsWith('/api/workbench/account?id='))result={orders:[{provider:'otpgmail',kind:'mail',provider_order_id:'synthetic-order',state:'ready',currency:'VND',amount_minor:1234}],attempts:[]};
       else if(req.url==='/api/workbench/proxies')result={coreAvailable:true,subscriptions:[{id:'subscription-fixture',name:'测试订阅',updated_at:1795881600}],nodes:[{id:'node-'+ 'a'.repeat(64),name:'测试节点',protocol:'trojan',subscription_id:'subscription-fixture',check:{ok:true,exit:'192.0.2.20',at:1795881600}}],leases:[]};
+      else if(req.url==='/api/workbench/catalog' && body.action==='displayRate'){if(failRate){res.statusCode=409;result={ok:false,reason:'display_rate_unavailable'};}else result={vndPerUsd:25000,updatedAt:Math.floor(Date.now()/1000),source:'https://otpgmail.net/api/rate'};}
+      else if(req.url==='/api/workbench/catalog' && body.provider==='hero' && failHero){res.statusCode=409;result={ok:false,reason:'provider_response_invalid'};}
+      else if(req.url==='/api/workbench/catalog' && body.provider==='otpgmail')result=[{provider:'otpgmail',service:'apple',id:'UA',iso:'UA',name:'Ukraine',price:140,currency:'VND',stock:10}];
       else if(req.url==='/api/workbench/catalog')result=body.action==='mailboxOffers'?{offers:[{warehouse:2,priceVnd:1234,stock:8}]}:[
         {provider:'hero',service:'wx',id:'117',iso:'PT',name:'葡萄牙',price:.05,currency:'USD',stock:10},
         {provider:'hero',service:'wx',id:'187',iso:'US',name:'美国',price:.02,currency:'USD',stock:30}];
@@ -56,7 +61,28 @@ test('workbench six pages use real API contracts, credentials, ordered resources
     await page.getByRole('button',{name:'查询国家、价格与库存',exact:true}).click();
     const rows=page.locator('#countries .catalog-row');await rows.first().waitFor();
     await rows.nth(0).getByRole('button',{name:'添加'}).click();await rows.nth(1).getByRole('button',{name:'添加'}).click();
-    await page.getByRole('button',{name:'查询仓库',exact:true}).click();await page.getByText('1234 VND',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'查询仓库',exact:true}).click();await page.getByText('≈ 0.04936 USDT',{exact:true}).waitFor();
+    assert.equal(await page.getByText('≈ 0.04936 USDT',{exact:true}).getAttribute('title'),'原价 1234 VND');
+    await page.locator('#phoneProvider').selectOption('otpgmail');
+    assert.equal(await page.locator('#countries .catalog-row').count(),0);
+    await page.getByRole('button',{name:'查询国家、价格与库存',exact:true}).click();
+    await page.getByText('≈ 0.0056 USDT',{exact:true}).waitFor();
+    failHero=true;
+    await page.locator('#phoneProvider').selectOption('hero');
+    assert.equal(await page.locator('#countries .catalog-row').count(),0);
+    await page.getByRole('button',{name:'查询国家、价格与库存',exact:true}).click();
+    await page.locator('#countries').getByText('供应商报价格式暂不可用，请稍后重试',{exact:true}).waitFor();
+    assert.equal(await page.locator('#countries .catalog-row').count(),0);
+    failHero=false;
+    let releaseHero;
+    heroGate=new Promise(resolve=>{releaseHero=resolve;});
+    const heroRequested=new Promise(resolve=>{onHeroRequest=resolve;});
+    await page.getByRole('button',{name:'查询国家、价格与库存',exact:true}).click();
+    await heroRequested;
+    await page.locator('#phoneProvider').selectOption('otpgmail');
+    releaseHero();heroGate=null;
+    await page.waitForFunction(()=>!document.querySelector('#loadCountries').disabled);
+    assert.equal(await page.locator('#countries .catalog-row').count(),0,'late Hero response must not appear under OTPGmail');
     await page.getByRole('button',{name:'保存选择',exact:true}).click();
     const saved=calls.find(c=>c.body?.profile);assert.deepEqual(saved.body.profile.phoneCountries.map(c=>c.iso),['PT','US']);
     assert.equal(saved.body.profile.registration.captcha_solver,'yes');
@@ -79,6 +105,13 @@ test('workbench six pages use real API contracts, credentials, ordered resources
     await page.setViewportSize({width:390,height:844});
     assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
     await page.screenshot({path:path.join(out,'mobile.png'),fullPage:true});
+    failRate=true;
+    await page.reload();await page.locator('#accountRows').getByText('sample@example.test',{exact:true}).waitFor();
+    await page.getByRole('link',{name:'创建管理',exact:true}).click();
+    await page.getByRole('button',{name:'供应商与资源',exact:true}).click();
+    await page.getByRole('button',{name:'查询仓库',exact:true}).click();
+    await page.getByText('1234 VND',{exact:true}).waitFor();
+    assert.match(await page.locator('#resourceRate').textContent(),/汇率暂不可用/);
     assert.deepEqual(errors,[]);
   }finally{await browser.close();await new Promise(resolve=>server.close(resolve));}
 });

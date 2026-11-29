@@ -33,7 +33,7 @@
 </section>
 </main>
 <dialog id="resourceDialog"><form method="dialog" class="dialog-header"><h2>供应商与资源</h2><button aria-label="关闭">×</button></form>
-<div class="dialog-body"><h3>号码国家队列</h3><div class="toolbar"><select id="phoneProvider" aria-label="号码供应商"><option value="hero">Hero</option><option value="otpgmail">OTPGmail</option></select><button id="loadCountries">查询国家、价格与库存</button></div><div id="countryQueue" class="queue"></div><div id="countries" class="catalog"></div>
+<div class="dialog-body"><p id="resourceRate" class="muted" hidden></p><h3>号码国家队列</h3><div class="toolbar"><select id="phoneProvider" aria-label="号码供应商"><option value="hero">Hero</option><option value="otpgmail">OTPGmail</option></select><button id="loadCountries">查询国家、价格与库存</button></div><div id="countryQueue" class="queue"></div><div id="countries" class="catalog"></div>
 <h3>邮箱仓库</h3><div class="toolbar"><span>OTPGmail</span><button id="loadMail">查询仓库</button></div><div id="mailOffers" class="catalog"></div><p class="muted">未勾选仓库时，任务执行时选择有货最低价仓库。</p>
 </div><div class="dialog-footer"><button id="saveResources" class="primary">保存选择</button></div></dialog>
 <dialog id="accountDialog"><form method="dialog" class="dialog-header"><h2 id="accountTitle">账户详情</h2><button aria-label="关闭">×</button></form><div id="accountDetails" class="dialog-body"></div></dialog>

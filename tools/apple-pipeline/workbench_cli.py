@@ -184,7 +184,7 @@ def dispatch(store, request):
     if operation == 'catalog':
         profile = store.profile()
         query = request['query']
-        if query.get('action') not in ('countries', 'phoneOffers', 'mailboxOffers'):
+        if query.get('action') not in ('countries', 'phoneOffers', 'mailboxOffers', 'displayRate'):
             raise ValueError('read_only_catalog_required')
         return provider_call(profile['resources'], **query)
     raise ValueError('unknown_operation')
