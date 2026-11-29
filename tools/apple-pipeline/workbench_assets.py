@@ -86,18 +86,22 @@ def capture_accounts(database, restore_root, panel_root=None):
     capture = Capture()
     db = sqlite3.connect(database)
     try:
-        rows = db.execute('SELECT id,device_dir FROM accounts').fetchall()
-        for account, directory in rows:
+        executors = {row[0] for row in db.execute('SELECT executor_id FROM tasks WHERE executor_id IS NOT NULL')}
+        rows = db.execute('SELECT id,device_dir,metadata FROM accounts').fetchall()
+        for account, directory, metadata in rows:
             if not re.fullmatch(r'[a-zA-Z0-9._-]{1,100}', account) or account in ('.', '..'):
                 raise ValueError('invalid_account_asset_id')
             target = 'assets/accounts/' + account
             capture.add(directory, target, ACCOUNT_FILES, ('native-adi',))
+            legacy_executor = json.loads(metadata).get('registrationTask')
+            if legacy_executor:
+                executors.add(legacy_executor)
             # A restored ledger uses its own captured identity. Old live
             # directories remain untouched and cannot accidentally be resumed.
             db.execute('UPDATE accounts SET device_dir=? WHERE id=?',
                        (str(Path(restore_root) / target), account))
         if panel_root:
-            for (executor,) in db.execute('SELECT executor_id FROM tasks WHERE executor_id IS NOT NULL'):
+            for executor in sorted(executors):
                 if not re.fullmatch(r'reg-\d{8}-[a-f0-9]{16}', executor):
                     raise ValueError('invalid_executor_asset_id')
                 source = Path(panel_root) / executor

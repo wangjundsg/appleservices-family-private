@@ -101,6 +101,18 @@ class AssetBackupTests(unittest.TestCase):
         with zipfile.ZipFile(self.backups.directory / repeated) as bundle:
             self.assertEqual(b'{"fixture":"original"}', bundle.read('assets/executors/' + executor + '/result.json'))
 
+    def test_legacy_account_receipt_is_backed_up_without_a_new_task(self):
+        executor = 'reg-20261129-' + 'b' * 16
+        self.store.account('fixture', 'fixture@example.test', '', 'US', str(self.device), {'registrationTask': executor})
+        jobs = self.root / 'jobs'
+        folder = jobs / executor
+        folder.mkdir(parents=True)
+        (folder / 'input.json').write_text('{"fixture":"legacy receipt"}')
+        name = self.backups.create(live_assets=True, panel_root=jobs)
+        with zipfile.ZipFile(self.backups.directory / name) as bundle:
+            self.assertEqual(b'{"fixture":"legacy receipt"}', bundle.read('assets/executors/' + executor + '/input.json'))
+        self.assertEqual([], self.store.batches())
+
     def test_registry_transfer_requires_backup_and_preserves_archived_identity(self):
         expected = [{'id': 'fixture', 'apple_id': 'fixture@example.test', 'dir': str(self.device)}]
         with patch('workbench_maintenance.create_backup', side_effect=ValueError('injected')):

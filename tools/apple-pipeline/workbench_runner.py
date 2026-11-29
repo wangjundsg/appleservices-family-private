@@ -142,6 +142,8 @@ def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, exe
 
 
 def main():
+    sys.stdin.reconfigure(encoding='utf-8')
+    sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', required=True)
     parser.add_argument('--panel-root', required=True)

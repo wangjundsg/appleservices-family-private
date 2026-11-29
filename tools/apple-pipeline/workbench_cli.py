@@ -191,6 +191,9 @@ def dispatch(store, request):
 
 
 def main():
+    # Go sends UTF-8 JSON regardless of the Windows console code page.
+    sys.stdin.reconfigure(encoding='utf-8')
+    sys.stdout.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', required=True)
     args = parser.parse_args()
