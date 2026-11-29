@@ -166,9 +166,6 @@ func (s *Server) ensureWorkbenchUSSubscription(ctx context.Context, task workben
 		if !known || check["balance_known"] != true {
 			return errors.New("subscription_balance_unconfirmed")
 		}
-		if missing, ok := check["missing_billing_fields"].([]any); ok && len(missing) > 0 {
-			return errors.New("subscription_billing_required")
-		}
 		_ = s.workbenchCall(ctx, map[string]any{"operation": "commerce_update", "id": task.ID, "state": "balance_verified", "balance": int64(balance)}, nil)
 		if balance < 99 {
 			var card struct {

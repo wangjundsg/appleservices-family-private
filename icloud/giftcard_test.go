@@ -141,8 +141,32 @@ func TestUSBalanceReadDoesNotReserveOrRedeemCard(t *testing.T) {
 	}
 }
 
+func TestGiftCardMissingBillingHintsDeferToApple(t *testing.T) {
+	for _, rejected := range []bool{false, true} {
+		f := newGiftFixture()
+		f.billing = `{"fullName":"Existing Name"}`
+		if rejected {
+			f.receipt = `{"status":-1,"dialog":{"kind":"billing"}}`
+		}
+		a, err := f.session(t).PrepareGiftCard(context.Background(), f.account, "US", testGiftCode)
+		if err != nil || len(a.Check().MissingFields) != 2 || f.redemptions != 0 {
+			t.Fatalf("billing hints blocked read-only preflight: %v", err)
+		}
+		result, err := a.Submit(context.Background())
+		if f.redemptions != 1 || result == nil {
+			t.Fatal("missing fields were treated as an Apple rejection")
+		}
+		if rejected && (err == nil || result.State != "unknown") {
+			t.Fatal("Apple billing dialog was ignored")
+		}
+		if !rejected && (err != nil || result.State != "credited") {
+			t.Fatalf("verified credit was rejected because of billing hints: %v", err)
+		}
+	}
+}
+
 func TestGiftCardPreconditionsBlockMutation(t *testing.T) {
-	for _, scenario := range []string{"account", "country", "storefront", "anonymous", "endpoint", "preflight-error", "preflight-empty", "preflight-purchase", "billing"} {
+	for _, scenario := range []string{"account", "country", "storefront", "anonymous", "endpoint", "preflight-error", "preflight-empty", "preflight-purchase"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newGiftFixture()
 			s := f.session(t)
@@ -163,16 +187,8 @@ func TestGiftCardPreconditionsBlockMutation(t *testing.T) {
 				f.preflight = `{}`
 			case "preflight-purchase":
 				f.preflight = `{"hasError":false,"redeemableOptions":[{"redeemActionType":"BuyProduct"}]}`
-			case "billing":
-				f.billing = `{"fullName":"Existing Name"}`
 			}
-			a, err := s.PrepareGiftCard(context.Background(), "owner@example.test", "US", testGiftCode)
-			if scenario == "billing" {
-				if err != nil || len(a.Check().MissingFields) != 2 {
-					t.Fatalf("missing fields not reported: %v", err)
-				}
-				_, err = a.Submit(context.Background())
-			}
+			_, err := s.PrepareGiftCard(context.Background(), "owner@example.test", "US", testGiftCode)
 			if err == nil || f.redemptions != 0 {
 				t.Fatalf("unsafe precondition passed: %v", err)
 			}
@@ -243,7 +259,13 @@ func TestUSBalanceUnknownIsNotZeroOrRedemptionPermission(t *testing.T) {
 	if err != nil || check.BalanceKnown || len(check.MissingFields) != 2 {
 		t.Fatal("missing balance was guessed or incomplete profile hidden")
 	}
-	if _, err := f.session(t).PrepareGiftCard(context.Background(), f.account, "US", testGiftCode); err == nil || f.redemptions != 0 {
+	a, err := f.session(t).PrepareGiftCard(context.Background(), f.account, "US", testGiftCode)
+	if err != nil || f.preflights != 1 {
+		t.Fatal("read-only preflight was blocked")
+	}
+	_, err = a.Submit(context.Background())
+	var failure *StorageError
+	if !errors.As(err, &failure) || failure.Stage != "gift-card-balance-unconfirmed" || f.redemptions != 0 {
 		t.Fatal("unknown balance allowed redemption")
 	}
 }

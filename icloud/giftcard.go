@@ -220,9 +220,6 @@ func (s *StoreCommerceSession) PrepareGiftCard(ctx context.Context, appleID, cou
 	if err != nil {
 		return nil, err
 	}
-	if !a.check.BalanceKnown {
-		return nil, giftFailure("balance-unconfirmed")
-	}
 	data, err := s.giftRequest(ctx, endpoints["codeDetails"], map[string]string{"code": code, "requestType": "PreRedeem"}, false)
 	if err != nil {
 		return nil, err
@@ -251,8 +248,11 @@ func (a *GiftCardAttempt) Check() GiftCardCheck {
 // Submit never follows replay, national-ID, terms, or payment dialogs. Such
 // responses need their own verified continuation before resuming this flow.
 func (a *GiftCardAttempt) Submit(ctx context.Context) (*GiftCardResult, error) {
-	if a == nil || a.session == nil || len(a.check.MissingFields) != 0 || !a.check.BalanceKnown {
-		return nil, giftFailure("billing-profile-required")
+	if a == nil || a.session == nil {
+		return nil, giftFailure("session")
+	}
+	if !a.check.BalanceKnown {
+		return nil, giftFailure("balance-unconfirmed")
 	}
 	if !a.submitted.CompareAndSwap(false, true) {
 		return nil, giftFailure("already-submitted")

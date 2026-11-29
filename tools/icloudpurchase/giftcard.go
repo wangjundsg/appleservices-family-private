@@ -44,9 +44,6 @@ func prepareGiftCard(ctx context.Context, commerce *icloud.StoreCommerceSession,
 	}
 	printed, _ := json.Marshal(check)
 	fmt.Printf("gift card preflight: %s\n", printed)
-	if len(check.MissingFields) != 0 {
-		return nil, "", fmt.Errorf("existing billing profile is incomplete; supply missing fields before redemption")
-	}
 	digest := sha256.Sum256([]byte(strings.ToLower(appleID) + "\x00" + code))
 	return a, fmt.Sprintf("%x", digest), nil
 }
@@ -55,6 +52,9 @@ func redeemGiftCard(ctx context.Context, commerce *icloud.StoreCommerceSession, 
 	a, digest, err := prepareGiftCard(ctx, commerce, appleID, country, path, enc)
 	if err != nil {
 		return err
+	}
+	if !a.Check().BalanceKnown {
+		return fmt.Errorf("gift card balance is unconfirmed; redemption not submitted")
 	}
 	// Unlike an arbitrary per-run journal, this guard survives restarting the
 	// command with a new journal. Keep it after both success and unknown outcomes.
