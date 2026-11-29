@@ -18,7 +18,7 @@ def classify(receipt):
         return 'succeeded', False
     if receipt.get('status') in ('cancelled', 'stopped'):
         return 'stopped', False
-    if receipt.get('verification_unfinished') is True and receipt.get('reason') in ('registration_email_code_timeout', 'registration_phone_code_timeout') and not receipt.get('account_created'):
+    if receipt.get('verification_unfinished') is True and receipt.get('reason') in ('registration_email_code_timeout', 'registration_phone_code_timeout', 'registration_phone_unavailable') and not receipt.get('account_created'):
         return 'failed', False
     if receipt.get('creation_rejected') is True and not receipt.get('account_created'):
         return 'failed', False
@@ -237,6 +237,35 @@ def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, exe
     return {'state': state, 'reason': result.get('reason', '')}
 
 
+def run_activation(store, task, executor, panel_root, bridge, execute=None):
+    import pipeline
+    execute = execute or pipeline.execute
+    if not re.fullmatch(r'reg-[0-9]{8}-[a-f0-9]{16}', executor or ''):
+        raise ResourceError('activation_binding_invalid')
+    with store.connection() as db:
+        origin = db.execute('SELECT * FROM tasks WHERE executor_id=? AND account_id=?', (executor, task['account_id'])).fetchone()
+    if not origin or origin['state'] in ('queued','running'):
+        raise ResourceError('registration_task_active')
+    folder = Path(panel_root) / executor
+    manifest, receipt = pipeline.read(folder / 'input.json'), pipeline.read(folder / 'result.json')
+    if (manifest.get('workbench_task') != origin['id'] or manifest.get('job_id') != executor
+            or receipt.get('account_created') is not True or receipt.get('active')):
+        raise ResourceError('activation_binding_invalid')
+    intent = store.begin_operation(task['id'], 'fresh-authentication')
+    if intent['existing']:
+        raise ResourceError('activation_start_requires_readback')
+    result = execute('recover-activation', executor, allow_purchase=False, panel_bridge=bridge)
+    manifest['panel_bridge'] = bridge
+    live = pipeline.Job(folder, manifest, result).panel_call('observe') if result.get('status') == 'ready' else {}
+    success = live.get('activated') and live.get('online') and live.get('installation_visible')
+    reason = 'online_confirmed' if success else result.get('reason') or 'activation_requires_readback'
+    if result.get('status') == 'ready' and not success:
+        reason = 'device_registration_unconfirmed'
+    store.finish_operation(task['id'], 'fresh-authentication', {'state': result.get('status'), 'reason': reason})
+    store.finish(task['id'], task['attempt_id'], 'succeeded' if success else 'needs_review',
+                 'verify' if success else result.get('stage') or 'authenticate', reason)
+
+
 def main():
     sys.stdin.reconfigure(encoding='utf-8')
     sys.stdout.reconfigure(encoding='utf-8')
@@ -252,6 +281,9 @@ def main():
         if task['kind'] == 'create' and request.get('allowPurchase') is not True:
             raise ResourceError('purchase_disabled')
         with exclusive_file(store.root.parent / ('.' + store.root.name + '-runner.lock')):
+            if task['kind'] == 'activate':
+                run_activation(store, task, request['executor'], args.panel_root, request['bridge'])
+                return 0
             from workbench_proxy import task_proxy
             with task_proxy(store, task) as (proxy, snapshot, auth):
                 if task['kind'] == 'proxy_check':

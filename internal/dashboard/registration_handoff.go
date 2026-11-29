@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,10 +86,11 @@ func (s *Server) attachRegistration(id string, input handoffInput) (*Account, er
 
 func (s *Server) serveRegistrationHandoff(w http.ResponseWriter, r *http.Request, id string) {
 	var body struct {
-		Action string `json:"action"`
-		Code   string `json:"code"`
-		Terms  string `json:"terms"`
-		Plan   string `json:"plan"`
+		Action   string `json:"action"`
+		Code     string `json:"code"`
+		Terms    string `json:"terms"`
+		Plan     string `json:"plan"`
+		Recovery int    `json:"recovery,omitempty"`
 	}
 	if !readJSON(w, r, &body) {
 		return
@@ -114,7 +116,8 @@ func (s *Server) serveRegistrationHandoff(w http.ResponseWriter, r *http.Request
 			}
 			value["gsa_verified"] = verifiedGSACheckpointReady(account.Dir, account.AppleID) && (!status.Running || (status.State != "initializing" && status.State != "signing_in" && status.State != "awaiting_sms"))
 			value["activated"] = acceptedCheckpointReady(account.Dir, account.AppleID)
-			value["waiting_sms"] = status.Running && status.State == "awaiting_sms"
+			value["waiting_sms"] = status.Running && (status.State == "awaiting_sms" || status.State == "awaiting_existing_sms")
+			value["sms_request_needed"] = status.Running && status.State == "awaiting_existing_sms"
 			value["online"] = status.Running && status.Authenticated
 			value["installation_visible"] = status.InstallationVisible
 			value["device_count"] = status.DeviceCount
@@ -134,9 +137,17 @@ func (s *Server) serveRegistrationHandoff(w http.ResponseWriter, r *http.Request
 	}
 	defer s.handoffMu.Unlock()
 	mutating := body.Action == "attach" || body.Action == "start" || body.Action == "sms" || body.Action == "activate" || body.Action == "activate-saved" || body.Action == "resume"
-	mutating = mutating || body.Action == "restart-activation" || body.Action == "sms-restart"
+	mutating = mutating || body.Action == "restart-activation" || body.Action == "sms-restart" || body.Action == "request-sms"
 	mutating = mutating || body.Action == "subscription-cancel" || body.Action == "subscription-auth" || body.Action == "subscription-buy" || body.Action == "family-create" || body.Action == "family-share" || body.Action == "family-join" || body.Action == "family-join-storage"
 	receiptFile := filepath.Join(folder, "handoff-actions.json")
+	receiptKey := body.Action
+	if body.Recovery < 0 || (body.Recovery != 0 && body.Action != "restart-activation" && body.Action != "sms-restart" && body.Action != "request-sms") {
+		http.Error(w, `{"state":"unknown"}`, 400)
+		return
+	}
+	if body.Recovery > 0 {
+		receiptKey += ":" + strconv.Itoa(body.Recovery)
+	}
 	receipts := map[string]handoffReceipt{}
 	encoded, _ := json.Marshal(body)
 	digest := sha256.Sum256(encoded)
@@ -168,8 +179,27 @@ func (s *Server) serveRegistrationHandoff(w http.ResponseWriter, r *http.Request
 		json.NewEncoder(w).Encode(map[string]any{"ok": false, "state": "unknown", "reason": "family_readback_required"})
 		return
 	}
+	if body.Recovery > 0 {
+		prior := ""
+		if body.Action == "sms-restart" || body.Action == "request-sms" {
+			prior = "restart-activation:" + strconv.Itoa(body.Recovery)
+		} else if body.Recovery > 1 {
+			prior = "restart-activation:" + strconv.Itoa(body.Recovery-1)
+			if body.Recovery == 2 && receipts[prior].State == "" {
+				prior = "restart-activation"
+			}
+		}
+		if prior != "" && receipts[prior].State != "succeeded" {
+			json.NewEncoder(w).Encode(map[string]any{"ok": false, "state": "unknown"})
+			return
+		}
+	}
+	if body.Action == "request-sms" && body.Recovery == 0 && receipts["start"].State != "succeeded" {
+		json.NewEncoder(w).Encode(map[string]any{"ok": false, "state": "unknown"})
+		return
+	}
 	if mutating {
-		if prior, exists := receipts[body.Action]; exists {
+		if prior, exists := receipts[receiptKey]; exists {
 			if prior.State == "succeeded" && prior.Digest == intent.Digest {
 				json.NewEncoder(w).Encode(prior.Result)
 				return
@@ -178,7 +208,7 @@ func (s *Server) serveRegistrationHandoff(w http.ResponseWriter, r *http.Request
 				return
 			}
 		}
-		receipts[body.Action] = intent
+		receipts[receiptKey] = intent
 		if writeRegisterJSON(receiptFile, receipts) != nil {
 			json.NewEncoder(w).Encode(map[string]any{"ok": false, "state": "unknown"})
 			return
@@ -206,7 +236,13 @@ func (s *Server) serveRegistrationHandoff(w http.ResponseWriter, r *http.Request
 						break
 					}
 				}
-				result = s.startAccount(ctx, account, credentials{AppleID: input.Email, Password: input.Password, TwoFactor: "sms"})
+				result = s.startAccount(ctx, account, credentials{AppleID: input.Email, Password: input.Password, TwoFactor: "sms-existing"})
+			}
+		case "request-sms":
+			if account != nil && s.accountStatus(account).State == "awaiting_existing_sms" {
+				if s.callFor(ctx, account.Dir, "/action", control.Action{Action: "resend-sms"}, &result) != nil {
+					result.OK = false
+				}
 			}
 		case "sms", "sms-restart":
 			if account != nil && registrationOTPPattern.MatchString(body.Code) {
@@ -268,7 +304,7 @@ func (s *Server) serveRegistrationHandoff(w http.ResponseWriter, r *http.Request
 		if value["state"] == "not_started" {
 			intent.State = "not_started"
 		}
-		receipts[body.Action] = intent
+		receipts[receiptKey] = intent
 		if writeRegisterJSON(receiptFile, receipts) != nil {
 			value = map[string]any{"ok": false, "state": "unknown"}
 		}

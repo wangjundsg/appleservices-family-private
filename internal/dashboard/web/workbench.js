@@ -20,6 +20,28 @@ function message(text){$('notice').textContent=text;$('notice').hidden=!text;}
 function reason(value){return reasons[value]||value||'—';}
 Object.assign(reasons,{provider_response_invalid:'供应商报价格式暂不可用，请稍后重试',provider_transport_unknown:'供应商连接失败，请稍后重试',provider_rate_limited:'供应商查询过于频繁，请稍后重试'});
 Object.assign(reasons,{mailbox_retained:'短信未完成；邮箱已保留供下一任务优先复用',registration_email_code_timeout:'邮箱两轮各两分钟仍未收码，本任务资源不再复用',registration_phone_code_timeout:'短信两轮各两分钟仍未收码',mailbox_reuse_expired:'原邮箱已无法继续收码',mailbox_reuse_fee_required:'原邮箱免费收码期已结束',mailbox_reuse_requires_readback:'原邮箱注册结果需先核实',mailbox_reuse_binding_invalid:'原邮箱订单归属需核实',replacement_number_requires_input:'原任务在换号时停止，需核实后处理',replacement_number_acquiring:'两轮收码未到，正在获取同国家的新号码',replacement_number_ready:'新号码已绑定，继续原注册流程',replacement_binding_invalid:'换号与原订单归属不一致，需核实',replacement_limit:'已达到本任务换号次数上限'});
+Object.assign(reasons,{
+  panel_activation_nac_failed:'NAC 激活验证连接失败，账号与设备已保留',
+  panel_fresh_login_started:'正在重新密码认证并完整激活',
+  panel_handoff_complete:'激活交接完成，已确认当时在线',
+  panel_activation_started:'正在完成激活',
+  activation_expired:'原号码有效期已结束，账号已保留，需恢复可用的验证方式',
+  activation_sms_expired:'密码认证要求短信，但原号码已过期；账号与设备已保留',
+  activation_confirmation_timeout:'本次激活未在时间窗口内完成，账号与失败证据已保留',
+  code_request_budget_exhausted:'原号码的短信请求额度已用尽，账号已保留',
+  code_rate_limited:'验证请求受到限流，已停止自动重试',
+  panel_handoff_requires_readback:'上次激活操作结果未确认，已停止重复提交',
+  panel_activation_requires_readback:'上次激活结果需核实，不能直接重放',
+  activation_start_requires_readback:'上次启动结果需核实',
+  activation_start_unconfirmed:'激活启动未确认，请查看原任务',
+  activation_executor_interrupted:'激活执行中断，需核实原任务结果',
+  registration_task_active:'原注册任务仍在运行',
+  account_worker_already_running:'该账户已有运行中的后台',
+  activation_binding_invalid:'原注册账号与资源归属需核实',
+  registration_phone_unavailable:'号码被明确拒收，本任务换号已停止',
+  replacement_number_acquiring:'正在获取同国家的新号码',
+  awaiting_email:'正在等待邮箱验证码',awaiting_sms:'正在等待手机验证码'
+});
 function date(value){if(!value)return '—';const d=new Date(typeof value==='number'?value*1000:value);return Number.isFinite(d.getTime())?d.toLocaleString('zh-CN',{hour12:false}):'—';}
 async function api(path,body){const response=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',cache:'no-store',headers:{'X-App-Token':token,'Content-Type':'application/json'},...(body===undefined?{}:{body:JSON.stringify(body)})});let result;try{result=await response.json();}catch{throw new Error('服务响应不可读');}if(!response.ok||result?.ok===false){const error=new Error(result.message||reason(result.reason||result.error));error.code=result.reason||result.error;error.status=response.status;throw error;}return result;}
 function actionButton(label,action,className){const b=node('button',label,className);b.type='button';b.addEventListener('click',async()=>{b.disabled=true;try{await action();}catch(e){message(e.message);}finally{b.disabled=false;}});return b;}

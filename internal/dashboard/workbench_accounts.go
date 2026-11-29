@@ -1,7 +1,11 @@
 package dashboard
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"os/exec"
+	"path/filepath"
 	"time"
 
 	"github.com/Laky-64/appleservices/internal/control"
@@ -38,9 +42,20 @@ func (s *Server) executeWorkbenchActivation(ctx context.Context, task workbenchT
 		}
 		return
 	}
+	if status.Running {
+		s.finishWorkbench(ctx, task, "waiting", "authenticate", "account_worker_already_running", false)
+		return
+	}
 	password := s.workbenchPassword(ctx, task.Account)
 	if password == "" {
 		s.finishWorkbench(ctx, task, "waiting", "authenticate", "account_password_required", false)
+		return
+	}
+	var origin struct {
+		JobID string `json:"job_id"`
+	}
+	if readRegisterJSON(filepath.Join(account.Dir, "registration-origin.json"), &origin) == nil && registerIDPattern.MatchString(origin.JobID) {
+		s.executeWorkbenchActivationRecovery(ctx, task, origin.JobID)
 		return
 	}
 	if err := archiveActivationAttempt(account.Dir); err != nil {
@@ -56,7 +71,11 @@ func (s *Server) executeWorkbenchActivation(ctx context.Context, task workbenchT
 	}
 	result := s.startAccount(ctx, account, credentials{AppleID: account.AppleID, Password: password, TwoFactor: "sms"})
 	if !result.OK {
-		s.finishWorkbench(ctx, task, "needs_review", "authenticate", result.Stage, false)
+		reason := result.Stage
+		if reason == "" {
+			reason = "activation_start_unconfirmed"
+		}
+		s.finishWorkbench(ctx, task, "needs_review", "authenticate", reason, false)
 		return
 	}
 	_ = s.workbenchCall(ctx, map[string]any{"operation": "finish_operation", "id": task.ID, "step": "fresh-authentication", "result": map[string]any{"worker_pid": result.WorkerPID}}, nil)
@@ -89,6 +108,43 @@ func (s *Server) executeWorkbenchActivation(ctx context.Context, task workbenchT
 			if status.State == "failed" {
 				s.finishWorkbench(ctx, task, "needs_review", status.FailureStage, status.FailureReason, false)
 				return
+			}
+		}
+	}
+}
+
+// Registered accounts reuse the original resource-bound fresh-auth flow,
+// including automatic SMS retrieval and durable recovery receipts.
+func (s *Server) executeWorkbenchActivationRecovery(ctx context.Context, task workbenchTask, executor string) {
+	data, _ := json.Marshal(map[string]any{"task": task, "executor": executor,
+		"bridge": map[string]string{"url": s.URL() + "/api/register/" + executor + "/handoff", "token": s.token}})
+	python := s.config.Python
+	if python == "" {
+		python = "python"
+	}
+	command := exec.Command(python, filepath.Join(s.config.RepoRoot, "tools", "apple-pipeline", "workbench_runner.py"), "--root", s.workbenchRoot(), "--panel-root", s.registerRoot())
+	command.Dir, command.Stdin = s.config.RepoRoot, bytes.NewReader(data)
+	configureProcess(command)
+	if err := command.Start(); err != nil {
+		s.finishWorkbench(ctx, task, "failed", "authenticate", "executor_start_failed", true)
+		return
+	}
+	done := make(chan error, 1)
+	go func() { done <- command.Wait() }()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-done:
+			s.finishWorkbench(ctx, task, "needs_review", "authenticate", "activation_executor_interrupted", false)
+			_ = s.syncWorkbenchAccounts(ctx)
+			return
+		case <-ticker.C:
+			var receipt pipelineReceipt
+			if readRegisterJSON(filepath.Join(s.registerFolder(executor), "result.json"), &receipt) == nil {
+				_ = s.workbenchCall(ctx, map[string]any{"operation": "progress", "id": task.ID, "attempt": task.Attempt, "stage": receipt.Stage, "reason": receipt.Reason}, nil)
 			}
 		}
 	}

@@ -420,6 +420,9 @@ func run() (runErr error) {
 				return err
 			}
 			lastSent := time.Now()
+			if *method == "sms-existing" {
+				lastSent = time.Time{}
+			} // This worker has not requested a code yet.
 			verified := false
 			for !verified {
 				select {

@@ -270,8 +270,8 @@ class PipelineTests(unittest.TestCase):
         self.job.update(stage="terms",status="needs_review",account_created=True,
                         operations={"start":{"state":"succeeded"}})
         seen=[]
-        observations=iter([{"gsa_verified":True,"running":False,"failed":True},{"activated":True,"online":False},
-                           {"activated":True,"online":True}])
+        observations=iter([{"gsa_verified":True,"running":False,"failed":True,"failure_reason":"automatic_activation_nac_failed"},
+                           {"waiting_sms":True,"sms_request_needed":True}])
         def panel(action,**body):
             seen.append(action)
             if action=="observe": return {"ok":True,**next(observations)}
@@ -279,7 +279,8 @@ class PipelineTests(unittest.TestCase):
         with patch.object(self.job,"panel_call",side_effect=panel),patch.object(p,"reserve_code") as reserve,patch.object(self.job,"create") as create:
             self.job.run(resume=True)
         self.assertEqual(self.job.status["status"],"needs_review")
-        self.assertEqual(self.job.status["reason"],"activation_expired")
+        self.assertEqual(self.job.status["reason"],"activation_sms_expired")
+        self.assertIn("restart-activation",seen)
         self.assertNotIn("activate-saved",seen)
         self.assertNotIn("start",seen)
         self.assertNotIn("sms",seen)

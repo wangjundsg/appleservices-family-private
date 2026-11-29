@@ -817,9 +817,13 @@ class Job:
             rejected = code == 1 and bool(re.fullmatch(r"hard-reject(?::\d+)?", evidence))
             self.update(create_exit_code=code, creation_rejected=rejected)
             if (self.cfg.get('browser_mode') == 'local' and code != 0 and outcome.get('state') == 'waiting_input' and outcome.get('phone_code_submitted') is False
-                    and evidence in ('email_step-code-timeout', 'phone_step-code-timeout')):
+                    and evidence in ('email_step-code-timeout', 'phone_step-code-timeout', 'phone_step-number-unavailable')):
                 self.update(verification_unfinished=True)
-                raise PipelineError('registration_email_code_timeout' if evidence.startswith('email_') else 'registration_phone_code_timeout', 'failed')
+                raise PipelineError({'email_step-code-timeout':'registration_email_code_timeout',
+                                     'phone_step-code-timeout':'registration_phone_code_timeout',
+                                     'phone_step-number-unavailable':'registration_phone_unavailable'}[evidence], 'failed')
+            if evidence == 'phone_rate_limited':
+                raise PipelineError('code_rate_limited', 'rate_limited')
             if code == 1 and outcome.get("submitted") is False:
                 self.update(registration_started=False)
                 if evidence in {"page_load_timeout", "page_load_failed"}:
@@ -1027,7 +1031,7 @@ class Job:
             # The hold code explains this refusal; the job keeps the reason that
             # made it unresolved.
             extra = {}
-            if (error.state in {"needs_review", "rate_limited"} and prior and prior != error.reason and prior not in {"form_running", "stage_started", "mailbox_purchase_pending", "panel_activation_started", "panel_login_started", "panel_fresh_login_started", "awaiting_sms"}
+            if (error.state in {"needs_review", "rate_limited"} and prior and prior != error.reason and prior not in {"form_running", "stage_started", "mailbox_purchase_pending", "panel_activation_started", "panel_login_started", "panel_fresh_login_started", "awaiting_sms", "awaiting_email", "awaiting_registration_code"}
                     and error.reason not in {"gsa_account_repair_required", "apple_sms_verify_precondition_failed"}):
                 extra["hold_reason"] = error.reason
                 self.update(status=error.state, reason=prior, cooldown_until=cooldown, **extra)
@@ -1089,7 +1093,7 @@ class Job:
     def panel_once(self, action, **body):
         self.check_cancel()
         operations = self.status.setdefault("operations", {})
-        key = action
+        key = action + (":" + str(body["recovery"]) if body.get("recovery") else "")
         digest=hashlib.sha256(json.dumps(body,sort_keys=True).encode()).hexdigest()
         if key in operations:
             if operations[key].get("state") == "succeeded" and operations[key].get("intent_hash")==digest: return operations[key]["result"]
@@ -1121,10 +1125,15 @@ class Job:
 
     def dashboard_handoff(self, saved_only=False):
         # The existing dashboard owns Mac identity/login/NAC; do not run the parallel CLI chain.
+        handoff_deadline = time.time()+600
         try:
             self.panel_once("attach")
             observed = self.panel_call("observe")
-            if saved_only and not (observed.get("gsa_verified") or observed.get("activated")):
+            recover_failed = saved_only and self.status.get("account_created") and observed.get("failed")
+            if recover_failed and observed.get("failure_reason") not in {"automatic_activation_unauthorized", "automatic_activation_nac_failed",
+                    "automatic_activation_delegate_refused", "automatic_activation_terms_unavailable"}:
+                raise PipelineError("panel_activation_requires_readback", "needs_review")
+            if saved_only and not (recover_failed or observed.get("gsa_verified") or observed.get("activated")):
                 raise PipelineError("panel_handoff_requires_readback", "needs_review")
             if observed.get("activated") and observed.get("online"):
                 self.complete_family()
@@ -1136,7 +1145,7 @@ class Job:
             sms_action = "sms"
             if observed.get("activated"):
                 deadline=time.time()+250
-            elif observed.get("gsa_verified"):
+            elif recover_failed or observed.get("gsa_verified"):
                 self.update(stage="terms", status="running", reason="panel_activation_started")
                 if not observed.get("running"):
                     if not saved_only or not observed.get("failed"):
@@ -1147,14 +1156,11 @@ class Job:
                     sms_action = "sms-restart"
                 deadline=time.time()+250
             else:
-                if timestamp(sms["expires_at"]) <= time.time(): raise PipelineError("activation_expired", "needs_review")
-                self.prepare_followup_sms()
-                reserve_code(sms)
                 started = self.panel_once("start")
                 expected_pid = started.get("worker_pid")
                 starting_until = time.time()+15
                 self.update(stage="gsa", reason="panel_login_started")
-                deadline=timestamp(sms["expires_at"])
+                deadline=time.time()+250
             delivered=False
             activation_seen=bool(observed.get("gsa_verified"))
             while time.time()<deadline:
@@ -1169,14 +1175,17 @@ class Job:
                     failure = observed.get("failure_reason", "")
                     restartable = failure in {"automatic_activation_unauthorized", "automatic_activation_nac_failed",
                                               "automatic_activation_delegate_refused", "automatic_activation_terms_unavailable"}
-                    if restartable and not self.status.get("activation_recovery_started"):
+                    if restartable:
+                        self.update(activation_failure_reason=failure)
+                        time.sleep(4)
+                        self.check_cancel()
                         started = self.restart_activation()
                         expected_pid = started.get("worker_pid")
                         starting_until = time.time()+15
                         sms_action = "sms-restart"
                         delivered = False
                         activation_seen = False
-                        deadline = min(timestamp(sms["expires_at"]), time.time()+250)
+                        deadline = min(handoff_deadline, time.time()+250)
                         continue
                     reason = {"automatic_activation_unauthorized":"panel_activation_unauthorized",
                               "automatic_activation_nac_failed":"panel_activation_nac_failed",
@@ -1190,20 +1199,25 @@ class Job:
                     break
                 if observed.get("gsa_verified"):
                     if not activation_seen:
-                        deadline=time.time()+250
+                        deadline=min(handoff_deadline,time.time()+250)
                         activation_seen=True
                     self.update(account_created=True, stage="terms", reason="panel_activation_started")
                     if not observed.get("running"):
                         raise PipelineError("panel_activation_unconfirmed", "needs_review")
                 if observed.get("waiting_sms") and not delivered:
                     self.update(status="waiting_input", reason="awaiting_sms")
+                    recovery = self.status.get("activation_recovery_round", 0) if sms_action == "sms-restart" else 0
+                    if timestamp(sms["expires_at"]) <= time.time():
+                        raise PipelineError("activation_sms_expired", "needs_review")
+                    if observed.get("sms_request_needed"):
+                        self.request_activation_sms(recovery)
                     code=self.next_code()
                     if code:
-                        self.panel_once(sms_action, code=code)
+                        self.panel_once(sms_action, code=code, **({"recovery": recovery} if recovery else {}))
                         delivered=True
                         self.update(status="running")
                 time.sleep(4)
-            else: raise PipelineError("activation_expired", "needs_review")
+            else: raise PipelineError("activation_confirmation_timeout", "needs_review")
             self.check_cancel()
             self.panel_once("resume")
             self.update(stage="keepalive", reason="panel_keepalive_started")
@@ -1230,18 +1244,37 @@ class Job:
             raise
 
     def restart_activation(self):
-        # One fresh authentication attempt, never a replay of the failed PET or
-        # an ambiguous start. Existing purchase and OTP budgets still apply.
-        if self.status.get("activation_recovery_started"):
-            raise PipelineError("panel_activation_recovery_exhausted", "needs_review")
-        if timestamp(self.cfg["sms"]["expires_at"]) <= time.time()+60:
-            raise PipelineError("activation_expired", "needs_review")
-        reserve_code(self.cfg["sms"])
-        self.update(activation_recovery_started=True, reason="panel_fresh_login_started", status="running", stage="gsa")
-        reply=sms_call(self.cfg["sms"], action="setStatus", status="3", id=self.cfg["sms"]["activation"])
-        if reply != "ACCESS_RETRY_GET":
-            raise PipelineError("followup_sms_requires_readback", "needs_review")
-        return self.panel_once("restart-activation")
+        # Each confirmed failed worker gets a new durable operation identity.
+        # There is no retry-count cap; only actual SMS challenges use SMS resources.
+        prior = self.status.get("activation_recovery_round", 0)
+        if not prior and self.status.get("activation_recovery_started"):
+            prior = 1  # Legacy first restart used an unsuffixed receipt key.
+            previous_key = "restart-activation"
+        else:
+            previous_key = "restart-activation:" + str(prior)
+        if prior and self.status.get("operations", {}).get(previous_key, {}).get("state") != "succeeded":
+            raise PipelineError("panel_handoff_requires_readback", "needs_review")
+        self.update(activation_recovery_started=True, activation_recovery_round=prior+1,
+                    reason="panel_fresh_login_started", status="running", stage="gsa")
+        return self.panel_once("restart-activation", recovery=prior+1)
+
+    def request_activation_sms(self, recovery):
+        key = str(recovery)
+        prepared = self.status.get("activation_sms_prepared", {})
+        if prepared.get(key) != "ready":
+            if key in prepared:
+                raise PipelineError("followup_sms_requires_readback", "needs_review")
+            if timestamp(self.cfg["sms"]["expires_at"]) <= time.time():
+                raise PipelineError("activation_sms_expired", "needs_review")
+            reserve_code(self.cfg["sms"])
+            prepared[key] = "intent"
+            self.update(activation_sms_prepared=prepared)
+            reply=sms_call(self.cfg["sms"], action="setStatus", status="3", id=self.cfg["sms"]["activation"])
+            if reply != "ACCESS_RETRY_GET":
+                raise PipelineError("followup_sms_requires_readback", "needs_review")
+            prepared[key] = "ready"
+            self.update(activation_sms_prepared=prepared)
+        self.panel_once("request-sms", **({"recovery":recovery} if recovery else {}))
 
     def complete_family(self):
         family=self.cfg.get("family", {})
@@ -1706,7 +1739,7 @@ class Job:
                     refund_after=iso(time.time() + 130) if not refunded else None)
 
 
-def execute(action, job_id=None, input_file=None, allow_purchase=False, resource_replacer=None):
+def execute(action, job_id=None, input_file=None, allow_purchase=False, resource_replacer=None, panel_bridge=None):
     cfg = read(input_file) if input_file else None
     folder = job_path(cfg["job_id"] if cfg else job_id)
     if action == "status": return read(folder / "result.json")
@@ -1762,7 +1795,22 @@ def execute(action, job_id=None, input_file=None, allow_purchase=False, resource
             atomic(folder / "input.json", cfg)
             status = None
         job = Job(folder, cfg, status, allow_purchase=allow_purchase, resource_replacer=resource_replacer)
-        if action == "cleanup":
+        if action == "recover-activation":
+            if (cfg.get("handoff") != "dashboard" or not job.status.get("account_created") or job.status.get("active")
+                    or any(op.get("state") != "succeeded" for op in job.status.get("operations", {}).values())):
+                raise PipelineError("panel_handoff_requires_readback", "needs_review")
+            if panel_bridge:
+                cfg["panel_bridge"] = panel_bridge
+                atomic(folder / "input.json", cfg)
+            job.check_cancel()
+            job.update(active=True)
+            try:
+                job.dashboard_handoff(saved_only=True)
+            except PipelineError as error:
+                job.update(status=error.state, reason=error.reason)
+            finally:
+                job.update(active=False)
+        elif action == "cleanup":
             job.cleanup_browser()
         elif action == "refund":
             job.settle_number()

@@ -436,12 +436,20 @@ async function phoneAction(page, labels, name) {
   await oncePhoneAction(name, async () => {
     const frame = await widgetFrame(page);
     if (!frame) throw new Error("phone_widget_missing");
-    await mech.phoneMenuAction(frame, labels, locator => mech.clickElement(locator, {mouse: page.mouse, sleep, scroll:nativeMode?scrollField:undefined}));
+    const click=locator => mech.clickElement(locator, {mouse: page.mouse, sleep, scroll:nativeMode?scrollField:undefined});
+    try { await mech.phoneMenuAction(frame, labels, click); }
+    catch(error) {
+      if(name!=="replace" || !["phone_help_not_found","phone_action_not_found"].includes(error.message))throw error;
+      const back=await mech.findAction(frame,["go back","返回","上一步"]);
+      if(!back.ok)throw error;
+      await click(back.locator);
+    }
   });
   return {asked: true, ok: true, how: name};
 }
 
 async function replacePhone(page) {
+  if (phoneCodeEverSubmitted) throw new Error("phone_submission_requires_readback");
   if (phoneReplacements >= (nativeMode ? 2 : 1)) return false;
   const file = String(arg("replacement-number-file", ""));
   if (!file) return false;
@@ -1889,7 +1897,13 @@ async function clickContinue(page, frame, tag = "") {
     if (!nativeMode) return picker(windowMs);
     const deadline=Math.min(Date.now()+windowMs,leaseDeadline);
     while(Date.now()<deadline) {
-      const state=flow.classifyScreen({text:await widgetText(page),url:page.url(),email,phone});
+      const text=await widgetText(page);
+      const state=flow.classifyScreen({text,url:page.url(),email,phone});
+      if(expected==="phone_step" && state==="phone_step") {
+        const problem=flow.phoneDeliveryProblem(text);
+        if(problem==="rate_limited")throw Object.assign(new Error("phone_rate_limited"),{evidence:"phone_rate_limited"});
+        if(problem==="unavailable")return {unavailable:true};
+      }
       if (["email_step","phone_step","success"].includes(state) && state!==expected) return {advanced:true};
       const hit=await picker(Math.min(10000,Math.max(0,deadline-Date.now())));
       if(hit)return hit;
@@ -2009,6 +2023,12 @@ async function clickContinue(page, frame, tag = "") {
       if (window.advanced) continue;
       picked = window.picked;
       if (window.replace && await replacePhone(page)) continue;
+      if (window.unavailable) {
+        finalState="waiting_input";
+        finalEvidence="phone_step-number-unavailable";
+        closeReason="phone-number-unavailable";
+        break;
+      }
     }
     let code = picked && typeof picked === "object" ? String(picked.code || "") : String(picked || "");
     if (!code && verdict === "email_step" && !nativeMode) {

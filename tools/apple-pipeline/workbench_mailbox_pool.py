@@ -27,7 +27,7 @@ def evidence(store, task_id, panel_root):
                           and last.get('state') == 'replacement_number_required'
                           and str(last.get('previous_activation')) == str(cfg['sms']['activation']))
     timed_out = (last.get('kind') == 'final' and last.get('state') == 'waiting_input'
-                 and last.get('evidence') == 'phone_step-code-timeout'
+                 and last.get('evidence') in ('phone_step-code-timeout', 'phone_step-number-unavailable')
                  and last.get('phone_code_submitted') is False)
     if (cfg.get('workbench_task') != task_id or cfg.get('job_id') != row['executor_id']
             or cfg.get('browser_mode') != 'local' or receipt.get('active')

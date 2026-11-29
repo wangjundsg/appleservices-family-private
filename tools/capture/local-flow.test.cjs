@@ -137,7 +137,7 @@ test("phone replacement consumes two distinct rounds and ignores stale handoffs"
   const source=fs.readFileSync(require.resolve("./create-account.cjs"),"utf8");
   const helper=source.slice(source.indexOf("async function replacePhone(page)"),source.indexOf("async function waitFor(producer"));
   const events=[];
-  const ctx=vm.createContext({phoneReplacements:0,nativeMode:true,activation:"1000",phone:"912345670",phoneCC:"PT",
+  const ctx=vm.createContext({phoneCodeEverSubmitted:false,phoneReplacements:0,nativeMode:true,activation:"1000",phone:"912345670",phoneCC:"PT",
     leaseDeadline:Date.now()+3600000,heroKey:"fixture",excludedSMS:new Set(),SMS_API_BASE:"fixture-api",
     arg:()=>"handoff.json",phoneAction:async()=>{},widgetFrame:async()=>({locator:()=>({waitFor:async()=>{}})}),
     mech:{PHONE_REPLACE_LABELS:[]},note:(_kind,e)=>{if(e.state)events.push(e.replacement);},
@@ -174,4 +174,43 @@ test('native CAPTCHA wrong answers can pass four submissions but expiry still st
   await ctx.submit();assert.equal(submits,6);
   submits=0;ctx.leaseDeadline=0;
   await assert.rejects(ctx.submit(),/captcha never accepted/);assert.equal(submits,0);
+});
+
+test('explicit phone delivery rejection replaces immediately without waiting or resending',async()=>{
+  const text="Verify Phone Number Enter the verification code sent to: Verification codes can’t be sent to this phone number at this time. Please try again later.";
+  assert.equal(flow.classifyScreen({text}), 'phone_step');
+  assert.equal(flow.phoneDeliveryProblem(text),'unavailable');
+  assert.equal(flow.phoneDeliveryProblem(text+' Too many requests'),'rate_limited');
+  assert.equal(flow.phoneDeliveryProblem('The verification code is incorrect'),'');
+  let now=0,reads=0;
+  const result=await mech.phoneCodeWindow({now:()=>now,firstMs:120000,secondMs:120000,
+    waitCode:async()=>{reads++;return {unavailable:true};},resend:async()=>{throw Error('must not resend');}});
+  assert.equal(reads,1);assert.equal(result.waitedMs,0);assert.equal(result.replace,true);
+});
+
+test('phone polling checks the displayed rejection before reading or waiting for SMS',async()=>{
+  const fs=require('node:fs'),vm=require('node:vm');
+  const source=fs.readFileSync(require.resolve('./create-account.cjs'),'utf8');
+  const start=source.indexOf('  async function waitForVerification(');
+  const helper=source.slice(start,source.indexOf('  // A person does not land',start));
+  const ctx=vm.createContext({nativeMode:true,leaseDeadline:Date.now()+120000,flow,email:'fixture@example.test',phone:'15550100100',page:{url:()=>''},widgetText:async()=>"Verify Phone Number Verification codes can’t be sent to this phone number at this time. Please try again later."});
+  vm.runInContext(helper+'globalThis.wait=waitForVerification',ctx);
+  const result=await ctx.wait('phone_step',async()=>{throw Error('must not poll provider');},120000);
+  assert.equal(result.unavailable,true);
+  ctx.widgetText=async()=>"Verify Phone Number Too many requests";
+  await assert.rejects(ctx.wait('phone_step',async()=>{throw Error('must not poll provider');},120000),/phone_rate_limited/);
+});
+
+test('only a proven missing change-number option permits Go Back; unknown clicks stop',async()=>{
+  const fs=require('node:fs'),vm=require('node:vm');
+  const source=fs.readFileSync(require.resolve('./create-account.cjs'),'utf8');
+  const helper=source.slice(source.indexOf('async function phoneAction('),source.indexOf('async function replacePhone('));
+  const clicks=[];let error='phone_action_not_found';
+  const ctx=vm.createContext({oncePhoneAction:async(_n,fn)=>fn(),widgetFrame:async()=>({}),nativeMode:true,scrollField:()=>{},sleep:async()=>{},page:{mouse:{}},
+    mech:{phoneMenuAction:async()=>{throw Error(error);},findAction:async()=>({ok:true,locator:'back'}),clickElement:async locator=>clicks.push(locator)}});
+  vm.runInContext(helper+'globalThis.action=phoneAction',ctx);
+  await ctx.action(ctx.page,[],'replace');assert.deepEqual(clicks,['back']);
+  error='click_timeout';
+  await assert.rejects(ctx.action(ctx.page,[],'replace'),/click_timeout/);
+  assert.deepEqual(clicks,['back']);
 });

@@ -65,6 +65,8 @@ func run() error {
 	transport := gsa.AppleRootTransport().(*http.Transport)
 	if *ipv4 {
 		useIPv4(transport)
+		closeDNS := useNACDNS(transport)
+		defer closeDNS()
 	}
 	defer transport.CloseIdleConnections()
 	client := http.Client{Transport: transport, Timeout: 30 * time.Second}

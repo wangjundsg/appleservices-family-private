@@ -359,7 +359,7 @@ async function phoneCodeWindow({ waitCode, resend, now = Date.now, deadline = In
   };
   let picked = await wait(firstMs);
   let resent = { asked: false, ok: false, how: "not-needed" };
-  if (!picked?.advanced && !channelCode(picked) && now() < deadline) {
+  if (!picked?.unavailable && !picked?.advanced && !channelCode(picked) && now() < deadline) {
     resent = await resend();
     if (resent && resent.ok) picked = await wait(secondMs);
   }
@@ -370,8 +370,9 @@ async function phoneCodeWindow({ waitCode, resend, now = Date.now, deadline = In
     resent,
     waitedMs: now() - started,
     advanced: Boolean(picked?.advanced),
+    unavailable: Boolean(picked?.unavailable),
     timedOut: !code && !picked?.advanced,
-    replace: !code && !picked?.advanced && Boolean(resent && resent.ok) && now() < deadline,
+    replace: !code && !picked?.advanced && (Boolean(picked?.unavailable) || Boolean(resent && resent.ok)) && now() < deadline,
   };
 }
 

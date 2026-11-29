@@ -238,7 +238,7 @@ function classifyScreen({ text = "", url = "", email = "", phone = "" } = {}) {
   const phoneDigits = String(phone || "").replace(/\D/g, "");
   const bodyDigits = body.replace(/\D/g, "");
   // Delivery headings outrank account identifiers quoted in the page footer.
-  if (/验证(?:你的|您的)?(?:电话|手机)号码|驗證(?:你的|您的)?(?:電話|手機)號碼|verify your (?:phone|mobile) number/i.test(body)) return "phone_step";
+  if (/验证(?:你的|您的)?(?:电话|手机)号码|驗證(?:你的|您的)?(?:電話|手機)號碼|verify (?:your )?(?:phone|mobile) number/i.test(body)) return "phone_step";
   if (/验证(?:你的|您的)?(?:电子邮件|邮箱)地址|驗證(?:你的|您的)?(?:電子郵件|郵箱)地址|verify your email/i.test(body)) return "email_step";
   const asksEmail = EMAIL_DELIVERY.test(body) || (literalEmail.length > 3 && body.includes(literalEmail));
   const asksPhone = PHONE_DELIVERY.test(body) || (phoneDigits.length >= 7 && bodyDigits.includes(phoneDigits.slice(-8)));
@@ -254,6 +254,13 @@ function emailUnavailable(text) {
   const message=String(text || "").replace(/\s+/g," ");
   return /\bthis email address is not available\b/i.test(message) ||
     /(?:此|该|這個|这个|該)(?:电子邮件|電子郵件|邮箱|郵箱)地址(?:不可用|无法使用|無法使用)/.test(message);
+}
+
+function phoneDeliveryProblem(text) {
+  const message=String(text || "").replace(/\s+/g," ");
+  if (/too many|rate limit|请求过于频繁|请求次数过多|稍后再发送/.test(message.toLowerCase())) return "rate_limited";
+  if (/verification codes? (?:can['’]?t|cannot) be sent to this phone number|(?:此|该|這個)(?:手机|電話|电话)号码.*(?:无法|不能|無法).*(?:发送|接收)|(?:无法|不能|無法).*(?:发送|傳送).*(?:此|该|這個)(?:手机|電話|电话)/i.test(message)) return "unavailable";
+  return "";
 }
 
 function captchaAdvanced({state, captchaPresent, creationFormPresent, codeInputs}) {
@@ -284,6 +291,7 @@ module.exports = {
   SCREEN_STATES,
   classifyScreen,
   emailUnavailable,
+  phoneDeliveryProblem,
   captchaAdvanced,
   creationRejected,
   clickTimeoutOutcome,
