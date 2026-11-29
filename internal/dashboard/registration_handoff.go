@@ -114,7 +114,7 @@ func (s *Server) serveRegistrationHandoff(w http.ResponseWriter, r *http.Request
 					value["failure_reason"] = reason
 				}
 			}
-			value["gsa_verified"] = verifiedGSACheckpointReady(account.Dir, account.AppleID) && (!status.Running || (status.State != "initializing" && status.State != "signing_in" && status.State != "awaiting_sms"))
+			value["gsa_verified"] = verifiedGSACheckpointReady(account.Dir, account.AppleID) && (!status.Running || (status.State != "initializing" && status.State != "signing_in" && status.State != "awaiting_sms" && status.State != "awaiting_existing_sms"))
 			value["activated"] = acceptedCheckpointReady(account.Dir, account.AppleID)
 			value["waiting_sms"] = status.Running && (status.State == "awaiting_sms" || status.State == "awaiting_existing_sms")
 			value["sms_request_needed"] = status.Running && status.State == "awaiting_existing_sms"

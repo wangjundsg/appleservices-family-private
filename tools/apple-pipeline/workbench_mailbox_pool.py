@@ -10,7 +10,7 @@ from workbench_store import encode
 from workbench_supply import ResourceError, provider_call
 
 
-def evidence(store, task_id, panel_root):
+def evidence(store, task_id, panel_root, review=None):
     import pipeline
     with store.connection() as db:
         row = db.execute('SELECT t.*,b.kind,b.snapshot FROM tasks t JOIN batches b ON b.id=t.batch_id WHERE t.id=?', (task_id,)).fetchone()
@@ -23,6 +23,11 @@ def evidence(store, task_id, panel_root):
     log = (folder / 'run.jsonl').read_bytes()
     events = [json.loads(line) for line in log.decode('utf-8').splitlines() if line.strip()]
     last = events[-1] if events else {}
+    if review is None:
+        with store.connection() as db:
+            saved = db.execute("SELECT result FROM operations WHERE task_id=? AND step='phone-rejection-review' AND state='succeeded'", (task_id,)).fetchone()
+        review = json.loads(saved['result']) if saved else {}
+    reviewed = reviewed_rejection(folder, cfg, receipt, log, events, review)
     legacy_change_form = (receipt.get('reason') == 'replacement_number_requires_input'
                           and last.get('state') == 'replacement_number_required'
                           and str(last.get('previous_activation')) == str(cfg['sms']['activation']))
@@ -32,7 +37,7 @@ def evidence(store, task_id, panel_root):
     if (cfg.get('workbench_task') != task_id or cfg.get('job_id') != row['executor_id']
             or cfg.get('browser_mode') != 'local' or receipt.get('active')
             or receipt.get('account_created') is not False or receipt.get('stage') != 'create'
-            or not (legacy_change_form or timed_out)
+            or not (legacy_change_form or timed_out or reviewed)
             or any(folder.glob('phone-*-code-*.json')) or (folder / 'browser.json').exists()
             or (folder / 'cancel.request').exists()):
         raise ResourceError('mailbox_reuse_requires_readback')
@@ -55,11 +60,59 @@ def evidence(store, task_id, panel_root):
             or original['email'].lower() != cfg['email'].lower()
             or bound['email'].lower() != cfg['email'].lower()):
         raise ResourceError('mailbox_reuse_binding_invalid')
-    digest = hashlib.sha256(log + encode(cfg).encode() + encode(receipt).encode()).hexdigest()
+    digest = hashlib.sha256(log + encode(cfg).encode() + encode(receipt).encode() + (encode(review).encode() if reviewed else b'')).hexdigest()
     with store.connection() as db:
         owner = db.execute('SELECT b.snapshot FROM tasks t JOIN batches b ON b.id=t.batch_id WHERE t.id=?', (mail['task_id'],)).fetchone()
     return {'task': dict(row), 'cfg': cfg, 'mail': mail, 'digest': digest,
             'settings': json.loads(owner['snapshot'])['resources']}
+
+
+def reviewed_rejection(folder, cfg, receipt, log, events, review):
+    # Legacy timeout screens need an explicit local visual review, never an
+    # automatic inference from an unknown result. Keep original evidence intact.
+    if not review or review.get('conclusion') != 'phone_rejected_before_code':
+        return False
+    last = events[-1] if events else {}
+    tags = [e.get('tag') for e in events if e.get('kind') == 'evidence' and e.get('at') == 'fail-shot']
+    filename = review.get('screenshot', '')
+    if (Path(filename).name != filename or not filename.endswith('.png') or filename[:-4] not in tags
+            or last.get('state') != 'unknown' or last.get('evidence') != 'page_transition_timeout'
+            or not any(e.get('state') == 'email_step' for e in events)
+            or any(e.get('state') in ('phone_step', 'success') for e in events)):
+        return False
+    try:
+        return review['sha256'] == {
+            'screenshot': hashlib.sha256((folder / filename).read_bytes()).hexdigest(),
+            'log': hashlib.sha256(log).hexdigest(),
+            'input': hashlib.sha256(encode(cfg).encode()).hexdigest(),
+            'receipt': hashlib.sha256(encode(receipt).encode()).hexdigest()}
+    except (OSError, KeyError):
+        return False
+
+
+def review_phone_rejection(store, task_id, panel_root, screenshot, reviewed_sha256):
+    """Local operator only, after inspecting the named rejection screenshot."""
+    import pipeline
+    with store.connection() as db:
+        row = db.execute('SELECT executor_id FROM tasks WHERE id=?', (task_id,)).fetchone()
+    if not row or not re.fullmatch(r'reg-[0-9]{8}-[a-f0-9]{16}', row['executor_id'] or ''):
+        raise ResourceError('mailbox_reuse_requires_readback')
+    folder = Path(panel_root) / row['executor_id']
+    if Path(screenshot).name != screenshot or not re.fullmatch(r'[a-f0-9]{64}', reviewed_sha256):
+        raise ResourceError('mailbox_reuse_requires_readback')
+    review = {'conclusion': 'phone_rejected_before_code', 'screenshot': screenshot,
+              'sha256': {'screenshot': reviewed_sha256,
+                         'log': hashlib.sha256((folder / 'run.jsonl').read_bytes()).hexdigest(),
+                         'input': hashlib.sha256(encode(pipeline.read(folder / 'input.json')).encode()).hexdigest(),
+                         'receipt': hashlib.sha256(encode(pipeline.read(folder / 'result.json')).encode()).hexdigest()}}
+    evidence(store, task_id, panel_root, review=review)
+    existing = store.begin_operation(task_id, 'phone-rejection-review')
+    if existing['existing']:
+        if existing['result'] != review:
+            raise ResourceError('mailbox_reuse_requires_readback')
+    else:
+        store.finish_operation(task_id, 'phone-rejection-review', review)
+    return retain(store, task_id, panel_root)
 
 
 def retain(store, task_id, panel_root):
@@ -81,7 +134,7 @@ def retain(store, task_id, panel_root):
             db.execute("INSERT INTO mailbox_pool VALUES(?,?,NULL,'available',?,?)",
                        (context['mail']['id'], task_id, context['digest'], time.time()))
         now = time.time()
-        db.execute("UPDATE tasks SET state='failed',retryable=0,reason='mailbox_retained',updated_at=? WHERE id=?", (now, task_id))
+        db.execute("UPDATE tasks SET state='failed',stage='phone',retryable=0,reason='mailbox_retained',updated_at=? WHERE id=?", (now, task_id))
         # Keep the original attempt and private pipeline receipt intact.
         store._event(db, task_id, None, 'failed', 'phone', 'mailbox_retained', now)
     return True

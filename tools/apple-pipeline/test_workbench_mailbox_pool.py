@@ -6,7 +6,7 @@ import unittest
 import pipeline
 from test_workbench_runner import RunnerTests
 from workbench_runner import run_create, classify
-from workbench_mailbox_pool import acquire, retain, valid_handoff, summary
+from workbench_mailbox_pool import acquire, retain, valid_handoff, summary, review_phone_rejection
 from workbench_backup import Backups
 from workbench_supply import ResourceError
 
@@ -33,6 +33,45 @@ class MailboxPoolTests(unittest.TestCase):
     def next_task(self):
         self.store.create_batch('second-task', 'create', 1, self.profile)
         return self.store.claim()
+
+    def legacy_rejection(self):
+        import hashlib
+        self.failed_sms(submitted=True)
+        receipt=pipeline.read(self.folder/'result.json')
+        receipt.update(status='needs_review',reason='awaiting_email')
+        pipeline.atomic(self.folder/'result.json',receipt)
+        events=[{'kind':'step','state':'email_step'},
+                {'kind':'error','error':'page_transition_timeout'},
+                {'kind':'evidence','at':'fail-shot','tag':'synthetic-rejection'},
+                {'kind':'final','state':'unknown','evidence':'page_transition_timeout','submitted':True}]
+        (self.folder/'run.jsonl').write_text('\n'.join(json.dumps(e) for e in events),encoding='utf-8')
+        (self.folder/'synthetic-rejection.png').write_bytes(b'operator-reviewed-synthetic-fixture')
+        return hashlib.sha256(b'operator-reviewed-synthetic-fixture').hexdigest()
+
+    def test_legacy_unknown_requires_visual_review_and_preserves_original_evidence(self):
+        digest=self.legacy_rejection()
+        original={name:(self.folder/name).read_bytes() for name in ('run.jsonl','result.json')}
+        self.assertFalse(retain(self.store,self.task['id'],self.root/'panel'))
+        self.assertTrue(review_phone_rejection(self.store,self.task['id'],self.root/'panel','synthetic-rejection.png',digest))
+        self.assertEqual('available',summary(self.store)[0]['state'])
+        row=self.store.batches()[0]['tasks'][0]
+        self.assertEqual((row['state'],row['stage'],row['reason']),('failed','phone','mailbox_retained'))
+        for name,data in original.items():self.assertEqual(data,(self.folder/name).read_bytes())
+        self.assertIsNotNone(acquire(self.store,self.next_task()['id'],self.root/'panel',self.reuse_provider))
+
+    def test_review_cannot_release_submitted_code_or_changed_screenshot(self):
+        digest=self.legacy_rejection()
+        with self.assertRaisesRegex(ResourceError,'requires_readback'):
+            review_phone_rejection(self.store,self.task['id'],self.root/'panel','synthetic-rejection.png','0'*64)
+        marker=self.folder/'phone-fixture-code-fixture.json'
+        marker.write_text('{}')
+        with self.assertRaisesRegex(ResourceError,'requires_readback'):
+            review_phone_rejection(self.store,self.task['id'],self.root/'panel','synthetic-rejection.png',digest)
+        marker.unlink()
+        review_phone_rejection(self.store,self.task['id'],self.root/'panel','synthetic-rejection.png',digest)
+        (self.folder/'synthetic-rejection.png').write_bytes(b'changed')
+        with self.assertRaisesRegex(ResourceError,'requires_readback'):
+            acquire(self.store,self.next_task()['id'],self.root/'panel',self.reuse_provider)
 
     def reuse_provider(self, settings, **request):
         action = request['action']
