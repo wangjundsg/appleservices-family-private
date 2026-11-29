@@ -60,13 +60,15 @@ test('workbench six pages use real API contracts, credentials, ordered resources
     await page.getByRole('button',{name:'供应商与资源',exact:true}).click();
     await page.getByRole('button',{name:'查询国家、价格与库存',exact:true}).click();
     const rows=page.locator('#countries .catalog-row');await rows.first().waitFor();
-    await rows.nth(0).getByRole('button',{name:'添加'}).click();await rows.nth(1).getByRole('button',{name:'添加'}).click();
-    await page.getByRole('button',{name:'查询仓库',exact:true}).click();await page.getByText('≈ 0.04936 USDT',{exact:true}).waitFor();
-    assert.equal(await page.getByText('≈ 0.04936 USDT',{exact:true}).getAttribute('title'),'原价 1234 VND');
+    assert.ok((await rows.nth(0).innerText()).includes('US$0.020'));
+    // Pick the more expensive country first: display sorting must not reorder the user's queue.
+    await rows.nth(1).getByRole('button',{name:'添加'}).click();await rows.nth(0).getByRole('button',{name:'添加'}).click();
+    await page.getByRole('button',{name:'查询仓库',exact:true}).click();await page.getByText('US$0.04936',{exact:true}).waitFor();
+    assert.equal(await page.getByText('US$0.04936',{exact:true}).getAttribute('title'),'原价 1234 VND');
     await page.locator('#phoneProvider').selectOption('otpgmail');
     assert.equal(await page.locator('#countries .catalog-row').count(),0);
     await page.getByRole('button',{name:'查询国家、价格与库存',exact:true}).click();
-    await page.getByText('≈ 0.0056 USDT',{exact:true}).waitFor();
+    await page.getByText('US$0.0056',{exact:true}).waitFor();
     failHero=true;
     await page.locator('#phoneProvider').selectOption('hero');
     assert.equal(await page.locator('#countries .catalog-row').count(),0);

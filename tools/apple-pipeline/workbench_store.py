@@ -76,6 +76,12 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE TABLE IF NOT EXISTS resource_bindings (
  kind TEXT NOT NULL, value TEXT NOT NULL COLLATE NOCASE,
  order_id TEXT NOT NULL UNIQUE REFERENCES orders(id), PRIMARY KEY(kind,value));
+CREATE TABLE IF NOT EXISTS mailbox_pool (
+ order_id TEXT PRIMARY KEY REFERENCES orders(id), source_task_id TEXT NOT NULL REFERENCES tasks(id),
+ leased_task_id TEXT UNIQUE REFERENCES tasks(id), state TEXT NOT NULL, proof TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS mailbox_reuses (
+ task_id TEXT PRIMARY KEY REFERENCES tasks(id), order_id TEXT NOT NULL REFERENCES orders(id),
+ source_task_id TEXT NOT NULL REFERENCES tasks(id), proof TEXT NOT NULL, created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS families (
  id TEXT PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES batches(id),
  region TEXT NOT NULL, state TEXT NOT NULL);
@@ -262,6 +268,8 @@ class Store:
     def retry(self, task):
         # Keep the same task/account/resources. Each execution gets a new attempt.
         with self.transaction() as db:
+            if db.execute('SELECT 1 FROM mailbox_pool WHERE source_task_id=?', (task,)).fetchone() or db.execute('SELECT 1 FROM mailbox_reuses WHERE source_task_id=?', (task,)).fetchone():
+                raise ValueError('mailbox_retained')
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task,)).fetchone()
             if not row or row['state'] != 'failed' or not row['retryable']:
                 raise ValueError('task_not_retryable')
@@ -315,7 +323,7 @@ class Store:
             replacement = (request or {}).get('replacement', 0)
             if type(replacement) is not int or not 0 <= replacement <= 3 or (replacement and kind != 'phone'):
                 raise ValueError('replacement_limit')
-            previous = db.execute("SELECT * FROM orders WHERE task_id=? AND kind=? AND state NOT IN ('unavailable','cancelled')", (task, kind)).fetchall()
+            previous = db.execute("SELECT * FROM orders WHERE task_id=? AND kind=? AND state NOT IN ('unavailable','cancelled','discarded')", (task, kind)).fetchall()
             if replacement:
                 saved = [json.loads(r['receipt']).get('request', {}) for r in previous]
                 offer = (request or {}).get('offer', {})
@@ -333,10 +341,10 @@ class Store:
 
     def orders(self, task, kind=None):
         with self.connection() as db:
-            return [dict(row) for row in db.execute('SELECT * FROM orders WHERE task_id=? AND (? IS NULL OR kind=?) ORDER BY rowid', (task, kind, kind))]
+            return [dict(row) for row in db.execute('SELECT * FROM orders WHERE (task_id=? OR id IN (SELECT order_id FROM mailbox_reuses WHERE task_id=?)) AND (? IS NULL OR kind=?) ORDER BY rowid', (task, task, kind, kind))]
 
     def record_order(self, intent_key, state, receipt, provider_order_id=None, amount_minor=None):
-        if state not in ('unknown', 'pending', 'ready', 'completed', 'cancelled', 'unavailable', 'needs_review'):
+        if state not in ('unknown', 'pending', 'ready', 'completed', 'cancelled', 'unavailable', 'needs_review', 'discarded'):
             raise ValueError('invalid_order_state')
         if amount_minor is not None and (type(amount_minor) is not int or amount_minor < 0):
             raise ValueError('invalid_order_amount')
@@ -373,7 +381,7 @@ class Store:
         with self.connection() as db:
             if not db.execute('SELECT 1 FROM accounts WHERE id=?', (account,)).fetchone():
                 raise ValueError('account_not_found')
-            orders = [dict(row) for row in db.execute('SELECT o.id,o.provider,o.kind,o.provider_order_id,o.state,o.currency,o.amount_minor FROM orders o JOIN tasks t ON t.id=o.task_id WHERE t.account_id=? ORDER BY o.rowid', (account,))]
+            orders = [dict(row) for row in db.execute('SELECT o.id,o.provider,o.kind,o.provider_order_id,o.state,o.currency,o.amount_minor FROM orders o WHERE o.task_id IN (SELECT id FROM tasks WHERE account_id=?) OR o.id IN (SELECT r.order_id FROM mailbox_reuses r JOIN tasks t ON t.id=r.task_id WHERE t.account_id=?) ORDER BY o.rowid', (account, account))]
             attempts = [dict(row) for row in db.execute('SELECT a.id,a.task_id,a.ordinal,a.state,a.started_at,a.finished_at,b.kind FROM attempts a JOIN tasks t ON t.id=a.task_id JOIN batches b ON b.id=t.batch_id WHERE t.account_id=? ORDER BY a.started_at DESC', (account,))]
             return {'orders': orders, 'attempts': attempts}
 

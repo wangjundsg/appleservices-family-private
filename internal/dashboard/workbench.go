@@ -360,7 +360,7 @@ func (s *Server) maintainWorkbench(ctx context.Context) {
 			s.maintainWorkbenchBackup(ctx)
 		}
 		var task workbenchTask
-		if err := s.workbenchCall(ctx, map[string]any{"operation": "claim"}, &task); err != nil || task.ID == "" {
+		if err := s.workbenchCall(ctx, map[string]any{"operation": "claim", "panelRoot": s.registerRoot()}, &task); err != nil || task.ID == "" {
 			continue
 		}
 		s.executeWorkbenchTask(ctx, task)

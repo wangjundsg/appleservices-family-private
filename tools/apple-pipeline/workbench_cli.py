@@ -122,8 +122,16 @@ def dispatch(store, request):
         return {'id': store.create_batch(request['requestKey'], request['kind'], request['count'], freeze_proxy(store, profile), request.get('accounts'))}
     if operation == 'batches':
         batches = store.batches()
+        from workbench_mailbox_pool import summary
+        pool = summary(store)
+        with store.connection() as db:
+            reused = {r['task_id']: r['source_task_id'] for r in db.execute('SELECT task_id,source_task_id FROM mailbox_reuses')}
         for batch in batches:
             batch['snapshot'] = public_profile(batch['snapshot'])
+            for task in batch['tasks']:
+                item = next((r for r in pool if r['source_task_id'] == task['id']), None)
+                task['mailboxState'] = item['state'] if item else ''
+                task['mailboxReusedFrom'] = reused.get(task['id'])
         return batches
     if operation == 'stop':
         store.stop(request['id'])
@@ -135,6 +143,13 @@ def dispatch(store, request):
         store.continue_waiting(request['id'])
         return {'ok': True}
     if operation == 'claim':
+        if request.get('panelRoot'):
+            from workbench_mailbox_pool import retain
+            for batch in store.batches():
+                if batch['kind'] == 'create':
+                    for task in batch['tasks']:
+                        if task['state'] in ('failed', 'needs_review', 'waiting') and task['reason'] in ('replacement_number_requires_input', 'registration_phone_code_timeout'):
+                            retain(store, task['id'], request['panelRoot'])
         return store.claim()
     if operation == 'running':
         return store.running()

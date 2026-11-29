@@ -473,6 +473,20 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(data["expected-egress-country"],"US")
         self.assertEqual(data["replacement-number-file"],str(self.root/"replacement-number.json"))
 
+    def test_local_unsubmitted_verification_timeout_is_failure_not_ambiguous_registration(self):
+        self.job.cfg.update(browser_mode='local', egress_mode='local', local_browser_proxy='http://127.0.0.1:12345', handoff='dashboard')
+        for channel in ('email', 'phone'):
+            outcome = {'state': 'waiting_input', 'evidence': channel+'_step-code-timeout', 'phone_code_submitted': False}
+            with patch.object(self.job, 'number'), patch.object(self.job, 'process', return_value=(4, outcome)):
+                with self.assertRaisesRegex(p.PipelineError, 'registration_'+channel+'_code_timeout') as caught:
+                    self.job.create()
+            self.assertEqual('failed', caught.exception.state)
+            self.assertTrue(self.job.status['verification_unfinished'])
+        outcome['phone_code_submitted'] = True
+        with patch.object(self.job, 'number'), patch.object(self.job, 'process', return_value=(4, outcome)):
+            with self.assertRaisesRegex(p.PipelineError, 'registration_requires_readback'):
+                self.job.create()
+
     def test_manual_number_replacement_never_buys(self):
         with patch.object(self.job,"supply") as supply:
             with self.assertRaisesRegex(p.PipelineError,"replacement_number_requires_input"):

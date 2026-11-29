@@ -270,6 +270,7 @@ async function failShot(reason) {
 // something to retry.
 let refundAttempted = false;
 let phoneSubmitted = false;
+let phoneCodeEverSubmitted = false;
 let submissionMayHaveLanded = false;
 async function autoRefund(reason) {
   if (!lifecycle.refundable(reason)) return null;
@@ -441,7 +442,7 @@ async function phoneAction(page, labels, name) {
 }
 
 async function replacePhone(page) {
-  if (phoneReplacements >= (nativeMode ? 3 : 1)) return false;
+  if (phoneReplacements >= (nativeMode ? 2 : 1)) return false;
   const file = String(arg("replacement-number-file", ""));
   if (!file) return false;
   // Prove the change-number form exists before requesting a paid resource.
@@ -1650,7 +1651,7 @@ async function clickContinue(page, frame, tag = "") {
   // 76 solver points. `tracker` counts consecutive repeats and the run stops
   // before paying for a third solve of the same bytes.
   const captchaTracker = new lib.CaptchaTracker();
-  for (let attempt = 1; attempt <= 4 && !submitted; attempt += 1) {
+  for (let attempt = 1; !submitted && (nativeMode ? Date.now() < leaseDeadline : attempt <= 4); attempt += 1) {
     const fr = await widgetFrame(page);
     if (!fr) break;
     await fillForm(fr, nativeMode && attempt>1);
@@ -1864,7 +1865,7 @@ async function clickContinue(page, frame, tag = "") {
     // Confirm the full editable form before requesting another paid mailbox.
     if (!await form.locator('input[name="phoneNumber"]').count() || !await form.locator('input[name="password"]').count())
       throw Object.assign(new Error("email_replacement_form_unavailable"),{state:"waiting_input"});
-    note("step",{state:"replacement_email_required",replacement:emailReplacements+1});
+    note("step",{state:"replacement_email_required",replacement:emailReplacements+1,on_form:onForm});
     const next = await waitFor(async()=>{
       if (!fs.existsSync(handoff))return "";
       const value=JSON.parse(fs.readFileSync(handoff,"utf8"));
@@ -1949,6 +1950,7 @@ async function clickContinue(page, frame, tag = "") {
         await waitNativeTransition(before,version);
       });
       note("step", { at: "inline-captcha", step, answered: Boolean(answer) });
+      if (nativeMode) step -= 1;
       continue;
     }
 
@@ -1985,10 +1987,9 @@ async function clickContinue(page, frame, tag = "") {
         waitCode: (windowMs) => waitForVerification("email_step",emailPicker,windowMs),
         deadline: leaseDeadline,
         log: note,
-        ...(nativeMode ? {firstMs:180000,secondMs:180000,resendEnabled:true,resend:resendEmailCode} : {}),
+        ...(nativeMode ? {firstMs:120000,secondMs:120000,resendEnabled:true,resend:resendEmailCode} : {}),
       });
       if (window.advanced) continue;
-      if (nativeMode && window.replace && await replaceEmail()) continue;
       note("step", {
         at: "email-window",
         waited_ms: window.waitedMs,
@@ -2003,7 +2004,7 @@ async function clickContinue(page, frame, tag = "") {
         waitCode: ms => waitForVerification("phone_step",windowMs=>waitFor(smsCode,windowMs,"sms-code"),ms),
         deadline: leaseDeadline,
         resend: () => phoneAction(page, mech.PHONE_RESEND_LABELS, "resend"),
-        ...(nativeMode ? {firstMs:180000,secondMs:180000} : {}),
+        ...(nativeMode ? {firstMs:120000,secondMs:120000} : {}),
       });
       if (window.advanced) continue;
       picked = window.picked;
@@ -2055,6 +2056,7 @@ async function clickContinue(page, frame, tag = "") {
     const beforeCode=nativeMode ? await observeNativeScreen() : null;
     const beforeCodeVersion=nativePostVersion;
     if (phoneSubmitted) {
+      phoneCodeEverSubmitted = true;
       const digest = createHash("sha256").update(code).digest("hex").slice(0, 16);
       await oncePhoneAction(`code-${digest}`, async () => {
         await fillDigits(current, code);
@@ -2086,13 +2088,13 @@ async function clickContinue(page, frame, tag = "") {
 
   // The terminal record goes last so a reader of run.jsonl sees the same state
   // this process exits with.
-  note("final", { state: finalState, submitted: submissionMayHaveLanded, evidence: clip(finalEvidence, 160), elapsed_ms: Date.now() - startedAt });
+  note("final", { state: finalState, submitted: submissionMayHaveLanded, phone_code_submitted:phoneCodeEverSubmitted, evidence: clip(finalEvidence, 160), elapsed_ms: Date.now() - startedAt });
   writeRunLog();
   // A close failure must not turn a recorded outcome into a second final record.
   // In attach mode the window belongs to Roxy: closing it is /browser/close's
   // job, never this driver's (REGISTRAR-CONTRACT §1.5).
   await closeOwnedBrowser();
-  console.log(JSON.stringify({ state: finalState, submitted: submissionMayHaveLanded, evidence: finalEvidence, outdir }));
+  console.log(JSON.stringify({ state: finalState, submitted: submissionMayHaveLanded, phone_code_submitted:phoneCodeEverSubmitted, evidence: finalEvidence, outdir }));
   process.exit(exitCode);
 })().catch(async (e) => {
   // Review B4: a thrown error is a named outcome too — `unknown` when a submit

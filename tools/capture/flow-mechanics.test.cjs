@@ -427,13 +427,13 @@ test("C: no-code timeout never invokes a throwing resend callback", async () => 
 
 // ---- E: one phone resend, then one replacement request -------------------
 
-test('E: local phone policy waits three minutes, resends once, then replaces after three more',async()=>{
+test('E: local phone policy waits two minutes, resends once, then replaces after two more',async()=>{
   const clock=fakeClock(),windows=[];let resends=0;
-  const result=await mech.phoneCodeWindow({now:clock.now,firstMs:180000,secondMs:180000,
+  const result=await mech.phoneCodeWindow({now:clock.now,firstMs:120000,secondMs:120000,
     waitCode:async ms=>{windows.push(ms);await clock.sleep(ms);return null;},
-    resend:async()=>{resends++;assert.equal(clock.now(),180000);return {asked:true,ok:true};}});
-  assert.deepEqual(windows,[180000,180000]);assert.equal(resends,1);
-  assert.equal(result.waitedMs,360000);assert.equal(result.replace,true);
+    resend:async()=>{resends++;assert.equal(clock.now(),120000);return {asked:true,ok:true};}});
+  assert.deepEqual(windows,[120000,120000]);assert.equal(resends,1);
+  assert.equal(result.waitedMs,240000);assert.equal(result.replace,true);
 });
 
 test("E: phone codes get two five-minute windows with exactly one resend", async () => {
@@ -582,7 +582,7 @@ test("wiring B: the submit is resolved by the shared finder, not by a loose sele
 
 test("wiring C: only the native path enables bounded email resend", () => {
   assert.match(source, /mech\.emailCodeWindow\(/, "the email step has no grace window");
-  assert.match(source, /nativeMode \? \{firstMs:180000,secondMs:180000,resendEnabled:true,resend:resendEmailCode\}/);
+  assert.match(source, /nativeMode \? \{firstMs:120000,secondMs:120000,resendEnabled:true,resend:resendEmailCode\}/);
   // The pickers take the window they are given instead of owning a fixed one.
   assert.match(source, /graphEmailCode\(emailRequestedAt, windowMs\)/);
   const sentAt=source.indexOf('emailRequestedAt = Date.now();',source.indexOf('submissionMayHaveLanded = true;'));

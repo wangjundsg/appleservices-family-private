@@ -18,6 +18,10 @@ def classify(receipt):
         return 'succeeded', False
     if receipt.get('status') in ('cancelled', 'stopped'):
         return 'stopped', False
+    if receipt.get('verification_unfinished') is True and receipt.get('reason') in ('registration_email_code_timeout', 'registration_phone_code_timeout') and not receipt.get('account_created'):
+        return 'failed', False
+    if receipt.get('creation_rejected') is True and not receipt.get('account_created'):
+        return 'failed', False
     if receipt.get('account_created') or receipt.get('registration_started') is not False:
         return 'needs_review', False
     safe = receipt.get('reason') in ('registration_page_load_failed', 'registration_input_invalid', 'registration_execution_failed')
@@ -108,7 +112,12 @@ def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, exe
         settings = profile['resources']
         supply = Acquisition(store, task['id'], settings, call)
         store.progress(task['id'], task['attempt_id'], 'mailbox')
-        mail = supply.acquire_mail(profile['mailWarehouses'])
+        from workbench_mailbox_pool import acquire as reuse_mailbox
+        mail = reuse_mailbox(store, task['id'], panel_root, call) or supply.acquire_mail(profile['mailWarehouses'])
+        if mail.get('reuse'):
+            seed.update(mail['identity'])
+            with store.transaction() as db:
+                db.execute('UPDATE task_inputs SET input=? WHERE task_id=?', (json.dumps(seed), task['id']))
         store.progress(task['id'], task['attempt_id'], 'phone')
         phone = supply.acquire_phone(profile['phoneCountries'])
         keys = {}
@@ -116,19 +125,50 @@ def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, exe
             keys[provider] = call(settings, action='credentials', provider=provider)['key']
         manifest = build_manifest(task, seed, mail, phone, settings, panel_root, bridge, keys)
         manifest['workbench_store'] = str(store.root)
+        if mail.get('reuse'):
+            manifest.update(workbench_mailbox_reuse=mail['reuse'], retry_of=mail['reuse']['executor'], otpgmail_key=mail['key'])
         mail_order = {'provider': 'otpgmail', 'orderId': mail['order_id'], 'email': mail['receipt']['email'],
-                      'warehouse': mail['receipt']['warehouse'], 'credentialFile': settings.get('credentialFile', '')}
+                      'warehouse': mail['receipt']['warehouse'], 'credentialFile': mail.get('credentialFile', settings.get('credentialFile', ''))}
         pipeline.atomic(folder / 'otpgmail-order.json', mail_order)
         pipeline.atomic(manifest_path, manifest)
         action = 'run'
     store.progress(task['id'], task['attempt_id'], 'create')
     pipeline.atomic(folder / 'panel.json', {'startedAt': dt.datetime.now(dt.timezone.utc).isoformat(), 'exitCode': None, 'imported': False})
     execute = execute or pipeline.execute
-    def replace_phone(job, index, is_live=None):
+    def replace_phone(job, index, is_live=None, kind='phone'):
+        if kind == 'mail':
+            if (job.cfg.get('workbench_task') != task['id'] or job.status.get('account_created')
+                    or type(index) is not int or not 1 <= index <= 3 or is_live is None or not is_live()):
+                raise pipeline.PipelineError('replacement_binding_invalid', 'needs_review')
+            current = pipeline.read(job.cfg['otpgmail_order_file'])
+            previous = [r for r in store.orders(task['id'], 'mail') if r['provider_order_id'] == current['orderId'] and r['state'] == 'ready']
+            if len(previous) != 1 or current['email'] != job.cfg['email']:
+                raise pipeline.PipelineError('replacement_binding_invalid', 'needs_review')
+            original = previous[0]
+            store.record_order(original['intent_key'], 'discarded', json.loads(original['receipt'])['response'])
+            with store.transaction() as db:
+                db.execute("UPDATE mailbox_pool SET state='discarded' WHERE order_id=? AND leased_task_id=?", (original['id'], task['id']))
+            def live_mail_call(settings, **request):
+                if not is_live():
+                    raise ResourceError('replacement_browser_closed')
+                job.check_cancel()
+                return call(settings, **request)
+            acquisition = Acquisition(store, task['id'], profile['resources'], live_mail_call)
+            acquisition.deadline = time.monotonic() + 50
+            mail = acquisition.acquire_mail(profile['mailWarehouses'])
+            if not is_live():
+                raise ResourceError('replacement_browser_closed')
+            key = live_mail_call(profile['resources'], action='credentials', provider='otpgmail')['key']
+            job.cfg['otpgmail_key'] = key
+            # A newly purchased mailbox no longer transfers the old reservation.
+            job.cfg.pop('workbench_mailbox_reuse', None)
+            job.cfg.pop('retry_of', None)
+            return {'orderId': mail['order_id'], 'email': mail['receipt']['email'], 'provider': 'otpgmail',
+                    'warehouse': mail['receipt']['warehouse'], 'credentialFile': profile['resources'].get('credentialFile', '')}
         # Only the live browser's confirmed change-number form invokes this
         # callback. All purchases still belong to the original SQLite task.
         if (job.cfg.get('workbench_task') != task['id'] or job.cfg.get('job_id') != seed['executor']
-                or job.status.get('account_created') or type(index) is not int or not 1 <= index <= 3):
+                or job.status.get('account_created') or type(index) is not int or not 1 <= index <= 2):
             raise pipeline.PipelineError('replacement_binding_invalid', 'needs_review')
         sms = job.cfg['sms']
         previous = [row for row in store.orders(task['id'], 'phone')
@@ -181,6 +221,16 @@ def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, exe
         pipeline.atomic(result_path, result)
     state, retryable = classify(result)
     store.finish(task['id'], task['attempt_id'], state, result.get('stage', ''), result.get('reason', ''), retryable)
+    from workbench_mailbox_pool import retain
+    if retain(store, task['id'], panel_root):
+        state = 'failed'
+    elif state == 'succeeded' or result.get('reason') == 'registration_email_code_timeout':
+        with store.transaction() as db:
+            db.execute("UPDATE mailbox_pool SET state=? WHERE leased_task_id=?", ('consumed' if state == 'succeeded' else 'discarded', task['id']))
+        if result.get('reason') == 'registration_email_code_timeout':
+            for order in store.orders(task['id']):
+                if order['state'] == 'ready':
+                    store.record_order(order['intent_key'], 'discarded', json.loads(order['receipt'])['response'])
     pipeline.atomic(folder / 'panel.json', {'startedAt': dt.datetime.now(dt.timezone.utc).isoformat(),
                     'finishedAt': dt.datetime.now(dt.timezone.utc).isoformat(), 'exitCode': 0 if state == 'succeeded' else 3,
                     'imported': result.get('handoff_complete') is True})

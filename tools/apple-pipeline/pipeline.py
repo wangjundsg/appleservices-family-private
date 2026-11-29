@@ -510,12 +510,23 @@ class Job:
         self.update(reason="replacement_number_ready", acquisition_id=request["acquisition_id"], number_replacements=index)
         atomic(self.folder / "replacement-number.json", result)
 
-    def replace_email(self, index=1):
-        if self.cfg.get("browser_mode") != "local" or not self.cfg.get("otpgmail_order_file") or not self.allow_purchase:
+    def replace_email(self, index=1, is_live=None):
+        if self.cfg.get("browser_mode") != "local" or not self.cfg.get("otpgmail_order_file") or not (self.allow_purchase or self.resource_replacer):
             raise PipelineError("replacement_email_requires_input", "waiting_input")
         folder = self.replacement_folder("email", index)
         handoff = folder / "replacement-email.json"
         intent = folder / "replacement-email-intent.json"
+        if self.resource_replacer is not None and not handoff.exists():
+            previous = self.cfg['email']
+            from workbench_supply import ResourceError
+            try:
+                order = self.resource_replacer(self, index, is_live, kind='mail')
+            except ResourceError as error:
+                raise PipelineError(error.code, 'needs_review') from None
+            order_file = folder / 'replacement-otpgmail-order.json'
+            atomic(order_file, order)
+            atomic(intent, {'previous_email': previous})
+            atomic(handoff, {'email': order['email'], 'previous_email': previous, 'order_file': str(order_file)})
         if not intent.exists():
             atomic(intent, {"previous_email": self.cfg["email"], "source_file": self.cfg["otpgmail_order_file"],
                             "acquisition_id": secrets.token_hex(16), "max_price_vnd": 700})
@@ -698,7 +709,9 @@ class Job:
                             if state == "replacement_email_required":
                                 if code_mode or self.method != "browser":
                                     raise PipelineError("replacement_wrong_stage", "needs_review")
-                                self.replace_email(event.get("replacement", 1))
+                                if self.resource_replacer is not None and event.get('on_form') is not True:
+                                    raise PipelineError('replacement_wrong_stage', 'needs_review')
+                                self.replace_email(event.get("replacement", 1), is_live=lambda: child.poll() is None)
                             if state == "replacement_number_required":
                                 if code_mode or self.method != "browser":
                                     raise PipelineError("replacement_wrong_stage", "needs_review")
@@ -803,6 +816,10 @@ class Job:
             evidence = outcome.get("evidence", "")
             rejected = code == 1 and bool(re.fullmatch(r"hard-reject(?::\d+)?", evidence))
             self.update(create_exit_code=code, creation_rejected=rejected)
+            if (self.cfg.get('browser_mode') == 'local' and code != 0 and outcome.get('state') == 'waiting_input' and outcome.get('phone_code_submitted') is False
+                    and evidence in ('email_step-code-timeout', 'phone_step-code-timeout')):
+                self.update(verification_unfinished=True)
+                raise PipelineError('registration_email_code_timeout' if evidence.startswith('email_') else 'registration_phone_code_timeout', 'failed')
             if code == 1 and outcome.get("submitted") is False:
                 self.update(registration_started=False)
                 if evidence in {"page_load_timeout", "page_load_failed"}:
@@ -1733,6 +1750,10 @@ def execute(action, job_id=None, input_file=None, allow_purchase=False, resource
                         previous_id = read(reservation)
                         previous = read(job_path(previous_id) / "result.json")
                         safe_retry = previous.get("creation_rejected") or (not previous.get("registration_started") and previous.get("status") in {"failed", "usage", "cancelled"})
+                        if cfg.get("workbench_mailbox_reuse") and cfg.get("workbench_store"):
+                            from workbench_store import Store
+                            from workbench_mailbox_pool import valid_handoff
+                            safe_retry = valid_handoff(Store(cfg['workbench_store']), cfg, previous_id, STATE)
                         if cfg.get("retry_of") != previous_id or previous.get("account_created") or previous.get("active") or not safe_retry:
                             raise PipelineError("account_already_has_a_job", "usage")
                     atomic(reservation, cfg["job_id"])

@@ -5,13 +5,13 @@ const mech=require("./flow-mechanics.cjs");
 const flow=require("./account-flow.cjs");
 
 for(const channel of ["email", "phone"]) {
-  test(`${channel}: local policy waits three minutes, resends once, then requests replacement`,async()=>{
+  test(`${channel}: local policy waits two minutes, resends once, then requests replacement`,async()=>{
     let now=0,resends=0;const windows=[];
-    const out=await mech[`${channel}CodeWindow`]({resendEnabled:true,firstMs:180000,secondMs:180000,now:()=>now,
+    const out=await mech[`${channel}CodeWindow`]({resendEnabled:true,firstMs:120000,secondMs:120000,now:()=>now,
       waitCode:async ms=>{windows.push(ms);now+=ms;return null;},
       resend:async()=>{resends++;return {asked:true,ok:true};}});
-    assert.deepEqual(windows,[180000,180000]);assert.equal(resends,1);
-    assert.equal(out.replace,true);assert.equal(out.waitedMs,360000);
+    assert.deepEqual(windows,[120000,120000]);assert.equal(resends,1);
+    assert.equal(out.replace,true);assert.equal(out.waitedMs,240000);
   });
 }
 test("Chinese and English delivery headings beat a quoted email address on phone screens",()=>{
@@ -30,7 +30,7 @@ test("paced dropdown anchors at the nearer end and settles before leaving",async
   assert.deepEqual(waits,[100,100,300]);
 });
 test("a user who advanced the page is never followed by a resend or replacement",async()=>{
-  const result=await mech.emailCodeWindow({resendEnabled:true,firstMs:180000,secondMs:180000,
+  const result=await mech.emailCodeWindow({resendEnabled:true,firstMs:120000,secondMs:120000,
     waitCode:async()=>({advanced:true}),resend:async()=>{throw Error("must not resend");}});
   assert.equal(result.advanced,true);assert.equal(result.timedOut,false);assert.equal(result.replace,false);
 });
@@ -132,7 +132,7 @@ test("inline replacement reuses the mailbox handoff without Back, submission, or
 });
 
 
-test("phone replacement consumes three distinct rounds and ignores stale handoffs",async()=>{
+test("phone replacement consumes two distinct rounds and ignores stale handoffs",async()=>{
   const fs=require("node:fs"),vm=require("node:vm");
   const source=fs.readFileSync(require.resolve("./create-account.cjs"),"utf8");
   const helper=source.slice(source.indexOf("async function replacePhone(page)"),source.indexOf("async function waitFor(producer"));
@@ -145,7 +145,7 @@ test("phone replacement consumes three distinct rounds and ignores stale handoff
     oncePhoneAction:async(_key,fn)=>fn(),clickContinue:async()=>{},fs:{existsSync:()=>true},
   });
   vm.runInContext(helper+"globalThis.replace=replacePhone",ctx);
-  for(let round=1;round<=3;round++) {
+  for(let round=1;round<=2;round++) {
     const previous=ctx.activation;let reads=0;
     ctx.fs.readFileSync=()=>JSON.stringify(++reads===1?{replacement:0}:
       {replacement:round,previous_activation:previous,activation:String(1000+round),phone:String(912345670+round),phonecc:"PT",expires_at:new Date(Date.now()+3600000).toISOString()});
@@ -154,5 +154,24 @@ test("phone replacement consumes three distinct rounds and ignores stale handoff
     assert.equal(ctx.phoneReplacements,round);
   }
   assert.equal(await ctx.replace({}),false);
-  assert.deepEqual(events,[1,2,3]);
+  assert.deepEqual(events,[1,2]);
+});
+
+test('native CAPTCHA wrong answers can pass four submissions but expiry still stops',async()=>{
+  const fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
+  const source=fs.readFileSync(require.resolve('./create-account.cjs'),'utf8');
+  const start=source.indexOf('  async function submitCreateForm()');
+  const helper=source.slice(start,source.indexOf('  await submitCreateForm();',start));
+  let submits=0;
+  const frame={locator:()=>({count:async()=>submits<6?1:0})};
+  const ctx=vm.createContext({path,awaitCaptcha:'',nativeMode:true,leaseDeadline:Date.now()+10000,
+    lib:{CaptchaTracker:class{}},widgetFrame:async()=>frame,fillForm:async()=>{},ensureEmailAvailable:async()=>{},
+    nativeCaptchaAnswer:async()=>({answer:'ABCDE'}),fillIfNeeded:async()=>{},sleep:async()=>{},
+    observeNativeScreen:async()=>({}),nativePostVersion:0,clickContinue:async()=>{submits++;},
+    waitNativeTransition:async()=>{},shot:async()=>{},widgetText:async()=>'',hardRefusal:async()=>({hit:false}),
+    note:()=>{},fs:{rmSync:()=>{}},page:{}});
+  vm.runInContext(helper+'globalThis.submit=submitCreateForm',ctx);
+  await ctx.submit();assert.equal(submits,6);
+  submits=0;ctx.leaseDeadline=0;
+  await assert.rejects(ctx.submit(),/captcha never accepted/);assert.equal(submits,0);
 });

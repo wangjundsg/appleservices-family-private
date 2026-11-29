@@ -4,6 +4,17 @@ const {Providers,countryIndex}=require('./workbench-providers.cjs');
 const reply=(data,status=200)=>({ok:status===200,status,text:async()=>JSON.stringify(data)});
 const otp=data=>reply({success:true,data});
 
+test('mailbox next code never authorizes a fee or rents another inbox',async()=>{
+  const {dispatch}=require('./workbench-providers.cjs');
+  let count=0;
+  await dispatch({settings:{otpGmailKey:'fixture'},action:'nextMailboxCode',id:'original-order'}, {fetchImpl:async(url,options)=>{
+    count++;assert.equal(url,'https://otpgmail.net/v1/orders/original-order/next-code');
+    assert.equal(options.method,'POST');assert.deepEqual(JSON.parse(options.body),{confirmFee:false});
+    return otp({listening:true});
+  }});
+  assert.equal(count,1);
+});
+
 test('display rate uses the official public reference without provider credentials',async()=>{
   const updatedAt=Math.floor(Date.now()/1000);
   const adapter=new Providers({},{fetchImpl:async(url,options)=>{

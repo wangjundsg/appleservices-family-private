@@ -43,7 +43,7 @@ class Providers {
     return {response,text};
   }
   async otp(route, {body, intent}={}) {
-    if (!/^(phone\/(config|services(?:\/[A-Za-z0-9_-]+\/countries(?:\/[A-Z-]+\/providers)?)?|orders(?:\/[A-Za-z0-9_-]+(?:\/(next|finish|cancel))?)?)|orders(?:\/[A-Za-z0-9_-]+)?)$/.test(route)) throw fail('provider_route_invalid');
+    if (!/^(phone\/(config|services(?:\/[A-Za-z0-9_-]+\/countries(?:\/[A-Z-]+\/providers)?)?|orders(?:\/[A-Za-z0-9_-]+(?:\/(next|finish|cancel))?)?)|orders(?:\/[A-Za-z0-9_-]+(?:\/next-code)?)?)$/.test(route)) throw fail('provider_route_invalid');
     const {response,text}=await this.request('https://otpgmail.net/v1/'+route,{
       timeoutMs:body===undefined?20000:60000,
       method:body===undefined?'GET':'POST', headers:{Authorization:'Bearer '+this.key('otpgmail'),
@@ -181,6 +181,7 @@ async function dispatch(input, options) {
     case 'displayRate':return provider.displayRate();
     case 'buyMailbox':return provider.buyMailbox(input.warehouse,input.intent);
     case 'readMailbox':return provider.otp('orders/'+input.id);
+    case 'nextMailboxCode':return provider.otp('orders/'+input.id+'/next-code',{body:{confirmFee:false}});
     default:throw fail('provider_action_invalid');
   }
 }

@@ -46,7 +46,7 @@ class Acquisition:
         return self.call(self.settings, **request)
 
     def existing(self, kind, replacement=0):
-        rows = [row for row in self.store.orders(self.task, kind) if row['state'] not in ('unavailable', 'cancelled')
+        rows = [row for row in self.store.orders(self.task, kind) if row['state'] not in ('unavailable', 'cancelled', 'discarded')
                 and json.loads(row['receipt']).get('request', {}).get('replacement', 0) == replacement]
         if len(rows) > 1:
             raise ResourceError('multiple_resource_orders_require_review')
