@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -19,7 +20,7 @@ import (
 	"howett.net/plist"
 )
 
-func run() error {
+func run() (runError error) {
 	dir := flag.String("dir", "", "bound account directory")
 	acceptedFile := flag.String("accepted", "", "private accepted iCloud checkpoint")
 	journalFile := flag.String("journal", "", "new owner-only attempt journal; never replay an existing attempt")
@@ -41,7 +42,13 @@ func run() error {
 	giftCountry := flag.String("gift-card-country", "", "issuing country declared by the card owner; currently US only")
 	giftCheck := flag.Bool("gift-card-check-only", false, "read Store billing readiness, balance and gift-code preflight; no redemption or purchase")
 	confirmGift := flag.Bool("confirm-gift-card", false, "redeem the supplied account-credit card once, then attempt the separately confirmed 50GB plan")
+	balanceCheck := flag.Bool("account-balance-only", false, "read the bound US account balance and billing readiness; no payment")
+	balanceFunded := flag.Bool("balance-funded-only", false, "require sufficient verified US account credit before the confirmed plan purchase")
+	redeemOnly := flag.Bool("redeem-only", false, "stop after the separately confirmed gift redemption; do not buy a plan")
 	flag.Parse()
+	if (*balanceCheck || *balanceFunded || *redeemOnly) && (!*nativeStore || !*claudeSkill || *confirm || *cancelAutoRenew || (*redeemOnly && !*confirmGift)) {
+		return fmt.Errorf("workbench credit operation requires the native US purchase skill")
+	}
 	giftMode := *giftFile != "" || *giftCountry != "" || *giftCheck || *confirmGift
 	if err := validateGiftMode(giftMode, *giftFile, *giftCountry, *giftCheck, *confirmGift, *confirmUS, *confirm, *claudeSkill, *nativeStore, *storeCheck, *cancelAutoRenew); err != nil {
 		return err
@@ -61,7 +68,7 @@ func run() error {
 	if *storeRetries < 0 || *storeRetries > 3 {
 		return fmt.Errorf("Store authentication retries must be between 0 and 3")
 	}
-	if ((!*confirm && !*confirmUS && !*cancelAutoRenew && !*giftCheck) || (*confirm && *confirmUS)) || *dir == "" || *acceptedFile == "" || *journalFile == "" {
+	if ((!*confirm && !*confirmUS && !*cancelAutoRenew && !*giftCheck && !*balanceCheck) || (*confirm && *confirmUS)) || *dir == "" || *acceptedFile == "" || *journalFile == "" {
 		return fmt.Errorf("explicit purchase confirmation, account, accepted checkpoint and new private journal required")
 	}
 	if _, err := os.Stat(*journalFile); !os.IsNotExist(err) {
@@ -142,18 +149,18 @@ func run() error {
 	}
 	fmt.Printf("pre-purchase quota; total-bytes=%d; paid-bytes=%d\n", quota.TotalBytes, quota.PaidBytes)
 	// Do not submit any upgrade while a paid plan is already present.
-	if quota.PaidBytes != 0 && !*cancelAutoRenew && !*giftCheck {
+	if quota.PaidBytes != 0 && !*cancelAutoRenew && !*giftCheck && !*balanceCheck {
 		return fmt.Errorf("existing paid capacity detected; purchase not submitted")
 	}
 	target := icloud.PurchaseTarget{Bytes: 50 * 1024 * 1024 * 1024, PriceMinor: 600, Currency: "CNY", Period: "month"}
 	expectedStoreTerms := "290399"
-	if *confirmUS || *giftCheck {
+	if *confirmUS || *giftCheck || *balanceCheck {
 		target = icloud.PurchaseTarget{Bytes: 50 * 1024 * 1024 * 1024, PriceMinor: 99, Currency: "USD", Period: "month"}
 		expectedStoreTerms = "290571"
 	}
 	storageToken := saved.Tokens["com.apple.gs.icloud.storage.buy"]
 	var plans *icloud.StoragePlanInfo
-	if !*cancelAutoRenew && !*giftCheck {
+	if !*cancelAutoRenew && !*giftCheck && !*balanceCheck && !*redeemOnly {
 		plans, err = icloud.FetchStorefrontPlanInfoWithStorageToken(ctx, username, accepted.Session.DSID, accepted.ADSID, token, storageToken, headers)
 		if err != nil {
 			return err
@@ -169,6 +176,18 @@ func run() error {
 	}
 	defer journal.Close()
 	enc := json.NewEncoder(journal)
+	defer func() {
+		if runError == nil {
+			return
+		}
+		reason := "subscription-step-failed"
+		var failure *icloud.StorageError
+		if errors.As(runError, &failure) {
+			reason = failure.Stage
+		}
+		_ = enc.Encode(map[string]any{"stage": "failed", "reason": reason})
+		_ = journal.Sync()
+	}()
 	binding := sha256.Sum256([]byte(username + "\x00" + saved.DSID + "\x00" + fmt.Sprintf("%x", device.Identifier)))
 	if err := enc.Encode(map[string]any{"time": time.Now().UTC().Format(time.RFC3339), "binding-sha256": fmt.Sprintf("%x", binding), "stage": "started", "target": target}); err != nil {
 		return fmt.Errorf("cannot record purchase intent")
@@ -258,6 +277,24 @@ func run() error {
 		if *storeCheck {
 			return nil
 		}
+		if *balanceCheck || *balanceFunded {
+			check, err := commerce.ReadUSAccountCredit(ctx, username)
+			if err != nil {
+				return err
+			}
+			if err := enc.Encode(map[string]any{"stage": "account-credit", "check": check}); err != nil {
+				return err
+			}
+			if err := journal.Sync(); err != nil {
+				return err
+			}
+			if *balanceCheck {
+				return nil
+			}
+			if check.BalanceMinor < target.PriceMinor || len(check.MissingFields) != 0 {
+				return fmt.Errorf("verified US account credit or billing readiness insufficient")
+			}
+		}
 		if *giftCheck {
 			_, _, err := prepareGiftCard(ctx, commerce, username, *giftCountry, *giftFile, enc)
 			return err
@@ -273,8 +310,13 @@ func run() error {
 		}
 		if before.Present {
 			if *cancelAutoRenew {
-				if err := commerce.CancelSkillAutoRenew(ctx, before); err != nil {
-					return err
+				if !before.MatchesTarget(target) {
+					return fmt.Errorf("existing subscription does not match the authorized plan")
+				}
+				if before.AutoRenew {
+					if err := commerce.CancelSkillAutoRenew(ctx, before); err != nil {
+						return err
+					}
 				}
 				check, err := commerce.ReadSkillSubscription(ctx)
 				if err != nil {
@@ -282,8 +324,25 @@ func run() error {
 				}
 				encoded, _ := json.Marshal(check)
 				fmt.Printf("auto-renew cancellation verified: %s\n", encoded)
-				if check.AutoRenew {
+				if check.AutoRenew || check.SubscriptionID != before.SubscriptionID {
 					return fmt.Errorf("auto-renew is still enabled")
+				}
+				quota, err := icloud.FetchStorageInfo(ctx, accepted.ServiceData, username, accepted.Session.DSID, accepted.ADSID, token, headers)
+				if err != nil || quota == nil || quota.PaidBytes < target.Bytes || !check.Present || !check.MatchesTarget(target) {
+					return fmt.Errorf("renewal cancellation capacity readback incomplete")
+				}
+				if err := enc.Encode(map[string]any{"stage": "renewal-disabled", "subscription": check, "paid_bytes": quota.PaidBytes, "expires_at": check.ExpiresAt}); err != nil {
+					return err
+				}
+				if *confirmUS {
+					if credit, creditErr := commerce.ReadUSAccountCredit(ctx, username); creditErr == nil {
+						if err := enc.Encode(map[string]any{"stage": "account-credit", "check": credit}); err != nil {
+							return err
+						}
+					}
+				}
+				if err := journal.Sync(); err != nil {
+					return err
 				}
 				return nil
 			}
@@ -297,6 +356,9 @@ func run() error {
 		if *confirmGift {
 			if err := redeemGiftCard(ctx, commerce, username, *giftCountry, *giftFile, *dir, enc, journal); err != nil {
 				return err
+			}
+			if *redeemOnly {
+				return nil
 			}
 			// Refresh the exact offer after redemption; balances and eligibility can change.
 			plans, err = icloud.FetchStorefrontPlanInfoWithStorageToken(ctx, username, accepted.Session.DSID, accepted.ADSID, token, storageToken, headers)

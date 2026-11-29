@@ -10,6 +10,7 @@ param(
     [int]$Port = 18741,
     [string]$RegisterConfig = '',
     [switch]$AllowPurchase,
+    [switch]$AllowSubscription,
     [switch]$PreflightOnly,
     [switch]$ValidateOnly
 )
@@ -55,11 +56,12 @@ $taskReceipt = [ordered]@{
     library_sha256 = (Get-FileHash -LiteralPath $taskLibrary -Algorithm SHA256).Hash.ToLowerInvariant()
     config_source = $taskConfigPath; config_sha256 = $taskEnvironment.APPLESERVICES_NETWORK_CONFIG_SHA256
     manual_start = $true; port = $Port; activation_route = 'direct'; activation_ip_family = 'ipv4'
-    registration_configured = [bool]$RegisterConfig; purchase_enabled = [bool]$AllowPurchase
+    registration_configured = [bool]$RegisterConfig; purchase_enabled = [bool]$AllowPurchase; subscription_enabled = [bool]$AllowSubscription
 }
 if ($ValidateOnly) { $taskReceipt | ConvertTo-Json; return }
 $taskArgs = @('-dir', $taskState, '-repo', $taskRepo, '-worker', $taskWorker, '-adi-dll', $taskLibrary, '-python', $Python, '-port', "$Port", '-manual-start')
 if ($AllowPurchase) { $taskArgs += '-allow-purchase' }
+if ($AllowSubscription) { $taskArgs += '-allow-subscription' }
 if ($PreflightOnly) { $taskArgs += '-network-preflight' }
 # Start-Process joins ArgumentList; quote each path rather than relying on spaces.
 $taskQuotedArgs = foreach ($taskArg in $taskArgs) {

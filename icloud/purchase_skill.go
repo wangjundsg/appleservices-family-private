@@ -655,12 +655,16 @@ type SkillSubscriptionInfo struct {
 	PlanName       string `json:"plan_name,omitempty"`
 	AutoRenew      bool   `json:"auto_renew"`
 	Verified50GB   bool   `json:"verified_50gb"`
+	ExpiresAt      string `json:"expires_at,omitempty"`
 }
 
 // MatchesTarget requires the storage amount and Store-formatted paid price to
 // match the exact authorized offer.
 func (info *SkillSubscriptionInfo) MatchesTarget(target PurchaseTarget) bool {
 	if info == nil {
+		return false
+	}
+	if _, _, ok := supported50GBTarget(target); !ok {
 		return false
 	}
 	amount := strings.ToUpper(strings.ReplaceAll(strings.ReplaceAll(info.StorageAmount, "\u00a0", ""), " ", ""))
@@ -715,6 +719,10 @@ func (s *StoreCommerceSession) ReadSkillSubscription(ctx context.Context) (*Skil
 		plan, _ := findSkillValue(detail, "latestPlan").(map[string]any)
 		info.PaidPrice, _ = plan["paidPrice"].(string)
 		info.PlanName, _ = plan["displayName"].(string)
+		// Use only an explicitly returned timestamp; never infer expiry from today.
+		if ms, ok := findSkillValue(detail, "expirationDateInMillis").(float64); ok && ms > 0 {
+			info.ExpiresAt = time.UnixMilli(int64(ms)).UTC().Format(time.RFC3339)
+		}
 		var renewKnown bool
 		info.AutoRenew, renewKnown = findSkillValue(detail, "isAutoRenewEnabled").(bool)
 		if !renewKnown {

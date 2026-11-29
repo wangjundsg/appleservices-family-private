@@ -88,6 +88,7 @@ type SubscriptionInfo struct {
 	Present   bool `json:"present"`
 	AutoRenew bool `json:"auto_renew"`
 	CN50GB    bool `json:"cn_50gb"`
+	US50GB    bool `json:"us_50gb"`
 }
 
 type ActivationInfo struct {

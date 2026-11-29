@@ -43,7 +43,7 @@ def inventory(directory, names, trees=()):
         if tree.exists():
             for path in tree.rglob('*'):
                 plain_path(path)
-                if path.is_file() and path.suffix.lower() not in ('.log', '.tmp', '.lock'):
+                if path.is_file() and path.suffix.lower() not in ('.log', '.tmp', '.lock', '.private'):
                     result[path.relative_to(root).as_posix()] = path
     return result
 
@@ -92,7 +92,7 @@ def capture_accounts(database, restore_root, panel_root=None):
             if not re.fullmatch(r'[a-zA-Z0-9._-]{1,100}', account) or account in ('.', '..'):
                 raise ValueError('invalid_account_asset_id')
             target = 'assets/accounts/' + account
-            capture.add(directory, target, ACCOUNT_FILES, ('native-adi',))
+            capture.add(directory, target, ACCOUNT_FILES, ('native-adi', 'gift-card-attempts', 'workbench-commerce'))
             legacy_executor = json.loads(metadata).get('registrationTask')
             if legacy_executor:
                 executors.add(legacy_executor)

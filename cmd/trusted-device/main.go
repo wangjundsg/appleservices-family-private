@@ -1009,7 +1009,8 @@ func run() (runErr error) {
 				return control.Result{Message: "订阅状态未核验；请检查商店认证，勿重复提交购买", Stage: "subscription-readback"}
 			}
 			target := appleservices.PurchaseTarget{Bytes: 50 * 1024 * 1024 * 1024, PriceMinor: 600, Currency: "CNY", Period: "month"}
-			return control.Result{OK: true, Stage: "subscription-verified", Message: "Apple 已返回当前订阅和续费状态", Subscription: &control.SubscriptionInfo{Present: sub.Present, AutoRenew: sub.AutoRenew, CN50GB: sub.MatchesTarget(target)}}
+			us := appleservices.PurchaseTarget{Bytes: target.Bytes, PriceMinor: 99, Currency: "USD", Period: "month"}
+			return control.Result{OK: true, Stage: "subscription-verified", Message: "Apple 已返回当前订阅和续费状态", Subscription: &control.SubscriptionInfo{Present: sub.Present, AutoRenew: sub.AutoRenew, CN50GB: sub.MatchesTarget(target), US50GB: sub.MatchesTarget(us)}}
 		}
 		if action == "family-refresh-auth" {
 			return refreshFamilyAuthentication(actionCtx, *dir, appleID, password)

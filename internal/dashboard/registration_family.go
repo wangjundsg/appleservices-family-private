@@ -190,11 +190,9 @@ func (f registrationFamilyFlow) run(action, selectedPlan string) map[string]any 
 			return fail("subscription_readback_required")
 		}
 	case "subscription-cancel":
-		if f.input.Family.Region != "CN" {
-			return fail("subscription_offer_unsupported")
-		}
 		result := f.worker("storage-cancel-auto-renew")
-		if !result.OK || result.Subscription == nil || !result.Subscription.Present || !result.Subscription.CN50GB || result.Subscription.AutoRenew {
+		match := result.Subscription != nil && ((f.input.Family.Region == "CN" && result.Subscription.CN50GB) || (f.input.Family.Region == "US" && result.Subscription.US50GB))
+		if !result.OK || !match || !result.Subscription.Present || result.Subscription.AutoRenew {
 			failure := fail("subscription_renewal_unconfirmed")
 			if !result.OK && result.Message != "" {
 				failure["message"] = result.Message

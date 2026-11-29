@@ -56,6 +56,52 @@ def public_profile(profile):
 
 def dispatch(store, request):
     operation = request['operation']
+    if operation == 'family_wake_members':
+        member = store.family_task(request['id'])
+        if not member or member['role'] != 'organizer':
+            raise ValueError('family_binding_invalid')
+        with store.transaction() as db:
+            db.execute("UPDATE tasks SET state='queued' WHERE state='waiting' AND reason='family_organizer_not_ready' "
+                "AND batch_id IN (SELECT id FROM batches WHERE stopped=0) AND id IN (SELECT task_id FROM family_members WHERE family_id=? AND role='member')", (member['family_id'],))
+        return {'ok': True}
+    if operation == 'gift_bind':
+        from workbench_commerce import bind_card
+        return bind_card(store, request['id'])
+    if operation == 'gift_result':
+        from workbench_commerce import gift_result
+        gift_result(store, request['id'], request['state'], request.get('reason', ''), request.get('credit'), request.get('balance'))
+        return {'ok': True}
+    if operation == 'commerce_update':
+        member = store.family_task(request['id'])
+        if not member or member['role'] != 'organizer':
+            raise ValueError('family_binding_invalid')
+        import time
+        with store.transaction() as db:
+            db.execute('INSERT INTO family_commerce(family_id,account_id,state,balance_minor,paid_bytes,auto_renew,expires_at,checked_at,reason) '
+                'VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(family_id) DO UPDATE SET state=excluded.state,'
+                'balance_minor=COALESCE(excluded.balance_minor,family_commerce.balance_minor),'
+                'paid_bytes=COALESCE(excluded.paid_bytes,family_commerce.paid_bytes),auto_renew=COALESCE(excluded.auto_renew,family_commerce.auto_renew),'
+                'expires_at=COALESCE(excluded.expires_at,family_commerce.expires_at),checked_at=excluded.checked_at,reason=excluded.reason',
+                (member['family_id'],member['account_id'],request['state'],request.get('balance'),request.get('paidBytes'),request.get('autoRenew'),request.get('expiresAt'),time.time(),request.get('reason','')))
+        return {'ok': True}
+    if operation == 'handoff_reconcile':
+        from workbench_handoff import reconcile
+        return reconcile(store)
+    if operation == 'account_page':
+        from workbench_account_query import query
+        return query(store, request.get('query', {}))
+    if operation in ('gift_cards', 'gift_import', 'handoff_authorize', 'handoffs', 'handoff_result'):
+        import workbench_commerce as commerce
+        if operation == 'gift_cards':
+            return commerce.cards(store)
+        if operation == 'gift_import':
+            return commerce.import_cards(store, request.get('codes'))
+        if operation == 'handoff_authorize':
+            return commerce.authorize_handoff(store, request['requestKey'], request['accounts'])
+        if operation == 'handoff_result':
+            commerce.handoff_result(store, request['id'], request['state'], request.get('reason', ''), request.get('remote', ''))
+            return {'ok': True}
+        return commerce.handoffs(store)
     if operation in ('proxies', 'save_subscription', 'subscription_private', 'archive_subscription'):
         from workbench_proxy import catalog, save_subscription, archive_subscription
         if operation == 'proxies':
@@ -96,6 +142,7 @@ def dispatch(store, request):
             if not resources.get(key) and prior.get('resources', {}).get(key):
                 resources[key] = prior['resources'][key]
         profile['resources'] = resources
+        profile['handoff'] = prior.get('handoff', {})
         store.save_profile(validate_profile(profile))
         return public_profile(store.profile())
     if operation == 'create_batch':
@@ -132,7 +179,8 @@ def dispatch(store, request):
                 item = next((r for r in pool if r['source_task_id'] == task['id']), None)
                 task['mailboxState'] = item['state'] if item else ''
                 task['mailboxReusedFrom'] = reused.get(task['id'])
-        return batches
+        from workbench_commerce import handoff_batches
+        return sorted(batches + handoff_batches(store), key=lambda b:b['created_at'], reverse=True)
     if operation == 'stop':
         store.stop(request['id'])
         return {'ok': True}
@@ -179,7 +227,12 @@ def dispatch(store, request):
     if operation == 'account_details':
         return store.account_details(request['id'])
     if operation == 'families':
-        return store.families()
+        rows = store.families()
+        with store.connection() as db:
+            for row in rows:
+                commerce = db.execute('SELECT * FROM family_commerce WHERE family_id=?', (row['id'],)).fetchone()
+                row['commerce'] = dict(commerce) if commerce else None
+        return rows
     if operation == 'family_task':
         return store.family_task(request['id'])
     if operation == 'begin_operation':

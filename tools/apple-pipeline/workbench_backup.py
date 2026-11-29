@@ -247,6 +247,13 @@ class Backups:
                     with closing(sqlite3.connect(root / 'workbench.sqlite3')) as db:
                         db.execute("UPDATE tasks SET state='needs_review',retryable=0,reason='restored_requires_readback' WHERE state IN ('running','queued','waiting')")
                         db.execute("UPDATE attempts SET state='needs_review' WHERE state='running'")
+                        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                        if 'gift_cards' in tables:
+                            db.execute("UPDATE gift_cards SET state='needs_review',reason='restored_requires_readback' WHERE state IN ('available','bound')")
+                        if 'mail_handoffs' in tables:
+                            db.execute("UPDATE mail_handoffs SET state='failed',reason='restored_requires_readback' WHERE state IN ('pending','needs_review')")
+                        if 'mail_handoff_items' in tables:
+                            db.execute("UPDATE mail_handoff_items SET state='failed',reason='restored_requires_readback' WHERE state IN ('pending','needs_review')")
                         db.commit()
                         if db.execute('PRAGMA integrity_check').fetchone()[0] != 'ok' or db.execute('PRAGMA foreign_key_check').fetchall():
                             raise ValueError('restore_integrity_failed')

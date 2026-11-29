@@ -84,6 +84,24 @@ func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
 			continue
 		}
 		metadata := map[string]any{"name": account.Name}
+		status := s.accountStatus(account)
+		activation := "needs_review"
+		if acceptedCheckpointReady(account.Dir, account.AppleID) {
+			activation = "activated"
+		} else if status.State == "failed" {
+			activation = "failed"
+		} else if status.State == "" || status.State == "stopped" {
+			activation = "inactive"
+		}
+		metadata["activationResult"] = activation
+		family, _, _ := readFamilyCache(account)
+		role := "none"
+		if family != nil && family.Organizer {
+			role = "organizer"
+		} else if family != nil && family.Member {
+			role = "member"
+		}
+		metadata["familyRole"] = role
 		password, region := "", ""
 		var device struct{ SerialNumber string }
 		if readRegisterJSON(filepath.Join(account.Dir, "device.json"), &device) == nil && device.SerialNumber != "" {
@@ -138,7 +156,7 @@ func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
 				metadata["observedExit"], metadata["proxyObservedAt"] = input.ProxySnapshot.Exit, input.ProxySnapshot.ObservedAt
 			}
 		}
-		if password == "" && s.mailBridgeReady(account) {
+		if password == "" && s.mailBridgeEligible(account) {
 			var credentials control.BridgeCredentials
 			if s.callFor(ctx, account.Dir, "/bridge-credentials", struct{}{}, &credentials) == nil && strings.EqualFold(credentials.AppleID, account.AppleID) {
 				password = credentials.Password
@@ -178,6 +196,31 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 	}
 	var request map[string]any
 	switch {
+	case path == "gifts" && r.Method == "GET":
+		request = map[string]any{"operation": "gift_cards"}
+	case path == "gifts" && r.Method == "POST":
+		var body struct {
+			Codes string `json:"codes"`
+		}
+		if !readJSONLimit(w, r, &body, 128<<10) {
+			return
+		}
+		request = map[string]any{"operation": "gift_import", "codes": body.Codes}
+	case path == "handoffs" && r.Method == "POST":
+		var body struct {
+			RequestKey string   `json:"requestKey"`
+			Accounts   []string `json:"accounts"`
+		}
+		if !readJSONLimit(w, r, &body, 1<<20) {
+			return
+		}
+		if err := s.syncWorkbenchAccounts(ctx); err != nil {
+			workbenchError(w, err)
+			return
+		}
+		request = map[string]any{"operation": "handoff_authorize", "requestKey": body.RequestKey, "accounts": body.Accounts}
+	case path == "handoffs" && r.Method == "GET":
+		request = map[string]any{"operation": "handoffs"}
 	case path == "profile" && r.Method == "GET":
 		request = map[string]any{"operation": "profile"}
 	case path == "profile" && r.Method == "POST":
@@ -266,20 +309,36 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 		// A failed pre-migration backup leaves JSON authoritative. Account
 		// inspection remains available; maintenance reports the backup failure.
 		_ = s.migrateWorkbenchRegistry(ctx)
+		if r.URL.Query().Has("page") {
+			query := map[string]any{}
+			for _, key := range []string{"page", "size", "q", "region", "activation", "family", "handoff", "from", "to"} {
+				if value := r.URL.Query().Get(key); value != "" {
+					query[key] = value
+				}
+			}
+			query["ids"] = r.URL.Query().Get("ids") == "1"
+			var result struct {
+				Items []map[string]any `json:"items,omitempty"`
+				IDs   []string         `json:"ids,omitempty"`
+				Page  int              `json:"page"`
+				Size  int              `json:"size"`
+				Total int              `json:"total"`
+				Pages int              `json:"pages"`
+			}
+			if err := s.workbenchCall(ctx, map[string]any{"operation": "account_page", "query": query}, &result); err != nil {
+				workbenchError(w, err)
+				return
+			}
+			s.decorateWorkbenchAccounts(result.Items)
+			json.NewEncoder(w).Encode(result)
+			return
+		}
 		var rows []map[string]any
 		if err := s.workbenchCall(ctx, map[string]any{"operation": "accounts"}, &rows); err != nil {
 			workbenchError(w, err)
 			return
 		}
-		for _, row := range rows {
-			id, _ := row["id"].(string)
-			if account := s.lookup(id); account != nil {
-				row["status"] = s.accountStatus(account)
-				row["activated"] = acceptedCheckpointReady(account.Dir, account.AppleID)
-				family, checked, stale := readFamilyCache(account)
-				row["family"], row["familyCheckedAt"], row["familyStale"] = family, checked, stale
-			}
-		}
+		s.decorateWorkbenchAccounts(rows)
 		json.NewEncoder(w).Encode(rows)
 		return
 	case (path == "stop" || path == "retry" || path == "continue") && r.Method == "POST":
@@ -300,6 +359,18 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	json.NewEncoder(w).Encode(result)
+}
+
+func (s *Server) decorateWorkbenchAccounts(rows []map[string]any) {
+	for _, row := range rows {
+		id, _ := row["id"].(string)
+		if account := s.lookup(id); account != nil {
+			row["status"] = s.accountStatus(account)
+			row["activated"] = acceptedCheckpointReady(account.Dir, account.AppleID)
+			family, checked, stale := readFamilyCache(account)
+			row["family"], row["familyCheckedAt"], row["familyStale"] = family, checked, stale
+		}
+	}
 }
 
 func workbenchError(w http.ResponseWriter, err error) {
@@ -323,6 +394,7 @@ func (s *Server) finishWorkbench(ctx context.Context, task workbenchTask, state,
 func (s *Server) maintainWorkbench(ctx context.Context) {
 	var unlock func()
 	var backupChecked time.Time
+	var handoffChecked time.Time
 	defer func() {
 		if unlock != nil {
 			unlock()
@@ -354,6 +426,10 @@ func (s *Server) maintainWorkbench(ctx context.Context) {
 		}
 		if err := s.workbenchCall(ctx, map[string]any{"operation": "recover"}, &recovery); err != nil || recovery.Busy {
 			continue
+		}
+		if time.Since(handoffChecked) >= 15*time.Second {
+			handoffChecked = time.Now()
+			_ = s.workbenchCall(ctx, map[string]any{"operation": "handoff_reconcile"}, nil)
 		}
 		if time.Since(backupChecked) >= time.Minute {
 			backupChecked = time.Now()
@@ -416,6 +492,11 @@ func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
 		}
 		status := s.accountStatus(account)
 		cacheSafeActionResult(account, &live)
+		if live.OK {
+			var family control.Result
+			_ = s.callFor(ctx,account.Dir,"/action",control.Action{Action:"family-info"},&family)
+			cacheSafeActionResult(account,&family)
+		}
 		if live.OK && live.Storage != nil && status.Running && status.Authenticated && acceptedCheckpointReady(account.Dir, account.AppleID) {
 			s.finishWorkbench(ctx, task, "succeeded", "verify", "online_confirmed", false)
 		} else {

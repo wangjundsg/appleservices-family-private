@@ -122,6 +122,8 @@ class Store:
             if version not in (0, 1):
                 raise ValueError('unsupported_database_version')
             db.executescript(SCHEMA)
+            from workbench_commerce import SCHEMA as COMMERCE_SCHEMA
+            db.executescript(COMMERCE_SCHEMA)
 
     @contextmanager
     def connection(self):
@@ -149,7 +151,7 @@ class Store:
     def create_batch(self, request_key, kind, count, snapshot, account_ids=None):
         if not isinstance(request_key, str) or not 8 <= len(request_key) <= 200:
             raise ValueError('request_key_required')
-        if kind not in KINDS or type(count) is not int or not 1 <= count <= 100:
+        if kind not in KINDS or type(count) is not int or not 1 <= count <= (100 if kind == 'create' else 10000):
             raise ValueError('invalid_batch')
         account_ids = account_ids or []
         if account_ids and (len(account_ids) != count or len(set(account_ids)) != count):
@@ -208,7 +210,7 @@ class Store:
             for row in db.execute('SELECT * FROM batches ORDER BY created_at DESC'):
                 batch = dict(row)
                 batch['snapshot'] = json.loads(batch['snapshot'])
-                batch['tasks'] = [dict(t) for t in db.execute('SELECT * FROM tasks WHERE batch_id=? ORDER BY ordinal', (row['id'],))]
+                batch['tasks'] = [dict(t) for t in db.execute('SELECT t.*,a.email FROM tasks t LEFT JOIN accounts a ON a.id=t.account_id WHERE t.batch_id=? ORDER BY t.ordinal', (row['id'],))]
                 batch['counts'] = {state: sum(t['state'] == state for t in batch['tasks']) for state in STATES}
                 result.append(batch)
             return result
@@ -291,6 +293,9 @@ class Store:
         # This is admission to the existing executor, never an override for an
         # ambiguous mutation. Resource executors read the bound order first.
         allowed = {'phone_order_pending', 'mailbox_order_pending',
+                   'gift_pool_empty', 'subscription_billing_required', 'subscription_auth_required',
+                   'subscription_disabled', 'subscription_balance_insufficient', 'family_account_not_activated',
+                   'family_preflight_required', 'family_not_eligible', 'family_existing_membership',
                    'family_organizer_not_ready', 'subscription_payment_required',
                    'us_gift_card_and_subscription_verification_required',
                    'account_region_requires_verification', 'account_password_required'}

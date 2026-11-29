@@ -123,6 +123,17 @@ func TestGiftCardReadsExistingBillingAndCreditsOnce(t *testing.T) {
 	}
 }
 
+func TestUSBalanceReadDoesNotReserveOrRedeemCard(t *testing.T) {
+	f := newGiftFixture()
+	check, err := f.session(t).ReadUSAccountCredit(context.Background(), "owner@example.test")
+	if err != nil || check.Currency != "USD" || check.BalanceMinor != 0 || f.summaryReads != 1 || f.preflights != 0 || f.redemptions != 0 {
+		t.Fatalf("unexpected balance operation: %v", err)
+	}
+	if _, err := f.session(t).ReadUSAccountCredit(context.Background(), "other@example.test"); err == nil {
+		t.Fatal("wrong account accepted")
+	}
+}
+
 func TestGiftCardPreconditionsBlockMutation(t *testing.T) {
 	for _, scenario := range []string{"account", "country", "storefront", "anonymous", "endpoint", "preflight-error", "preflight-empty", "preflight-purchase", "billing"} {
 		t.Run(scenario, func(t *testing.T) {

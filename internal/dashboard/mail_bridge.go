@@ -28,6 +28,44 @@ func (s *Server) mailBridgeStatus(account *Account) (bool, string) {
 	if account == nil {
 		return false, "account_missing"
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if !s.mailBridgeAuthorizations(ctx)[account.ID] {
+		return false, "manual_import_required"
+	}
+	return s.mailBridgeExportEligibility(account, true)
+}
+
+func (s *Server) mailBridgeAuthorizations(ctx context.Context) map[string]bool {
+	allowed := map[string]bool{}
+	var rows []struct {
+		Account string `json:"account_id"`
+		State   string `json:"state"`
+	}
+	if s.workbenchCall(ctx, map[string]any{"operation": "handoffs"}, &rows) != nil {
+		return allowed
+	}
+	for _, row := range rows {
+		if row.State == "pending" || row.State == "needs_review" {
+			allowed[row.Account] = true
+		}
+	}
+	return allowed
+}
+
+func (s *Server) mailBridgeEligible(account *Account) bool {
+	ready, _ := s.mailBridgeEligibility(account)
+	return ready
+}
+
+func (s *Server) mailBridgeEligibility(account *Account) (bool, string) {
+	return s.mailBridgeExportEligibility(account, false)
+}
+
+func (s *Server) mailBridgeExportEligibility(account *Account, manual bool) (bool, string) {
+	if account == nil {
+		return false, "account_missing"
+	}
 	if accountguard.Check(account.Dir) != nil {
 		return false, "account_protected"
 	}
@@ -48,7 +86,12 @@ func (s *Server) mailBridgeStatus(account *Account) (bool, string) {
 		return false, "worker_upgrade_required"
 	}
 	var liveStatus Status
-	if json.Unmarshal(live.Status, &liveStatus) != nil || liveStatus.PID != status.PID || !normalizeHealth(account.Dir, liveStatus).SessionVerified {
+	if json.Unmarshal(live.Status, &liveStatus) != nil || liveStatus.PID != status.PID || !liveStatus.Running {
+		return false, "session_unverified"
+	}
+	// Manual import hands subsequent login to 8788. Its existing device-code
+	// adapter explicitly supports local codes independently of old GSA freshness.
+	if !normalizeHealth(account.Dir, liveStatus).SessionVerified && !(manual && live.CodeReady && slices.Contains(live.Capabilities, control.LocalCodeCapability)) {
 		return false, "session_unverified"
 	}
 	if !live.BridgeCredentialsReady {
@@ -65,16 +108,20 @@ func (s *Server) mailBridgeStatus(account *Account) (bool, string) {
 	return true, ""
 }
 
-func (s *Server) serveMailBridgeAccounts(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) serveMailBridgeAccounts(w http.ResponseWriter, r *http.Request) {
 	s.accountsMu.Lock()
 	accounts := append([]*Account(nil), s.accounts...)
 	s.accountsMu.Unlock()
 	items := make([]mailBridgeAccount, 0, len(accounts))
+	allowed := s.mailBridgeAuthorizations(r.Context())
 	for _, account := range accounts {
 		if strings.TrimSpace(account.AppleID) == "" {
 			continue
 		}
-		ready, reason := s.mailBridgeStatus(account)
+		ready, reason := false, "manual_import_required"
+		if allowed[account.ID] {
+			ready, reason = s.mailBridgeExportEligibility(account, true)
+		}
 		items = append(items, mailBridgeAccount{ID: account.ID, AppleID: account.AppleID, Ready: ready, Reason: reason})
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"accounts": items})

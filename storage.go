@@ -32,16 +32,24 @@ func (l *Login) SkillStorageSubscription(ctx context.Context, cancelRenewal bool
 		return sub, err
 	}
 	target := PurchaseTarget{Bytes: 50 * 1024 * 1024 * 1024, PriceMinor: 600, Currency: "CNY", Period: "month"}
+	us := PurchaseTarget{Bytes: target.Bytes, PriceMinor: 99, Currency: "USD", Period: "month"}
+	if sub != nil && sub.MatchesTarget(us) {
+		target = us
+	}
 	if sub == nil || !sub.Present || !sub.MatchesTarget(target) {
-		return nil, errors.New("appleservices: current subscription is not the CN 50GB plan")
+		return nil, errors.New("appleservices: current subscription is not a verified CN or US 50GB plan")
 	}
 	if sub.AutoRenew {
+		subscriptionID := sub.SubscriptionID
 		if err := l.storeCommerce.CancelSkillAutoRenew(ctx, sub); err != nil {
 			return nil, err
 		}
 		sub, err = l.storeCommerce.ReadSkillSubscription(ctx)
 		if err != nil {
 			return nil, err
+		}
+		if sub == nil || sub.SubscriptionID != subscriptionID {
+			return nil, errors.New("appleservices: subscription binding changed during cancellation")
 		}
 	}
 	if sub == nil || !sub.Present || !sub.MatchesTarget(target) || sub.AutoRenew {

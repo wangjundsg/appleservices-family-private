@@ -180,7 +180,17 @@ func (s *Server) executeWorkbenchFamily(ctx context.Context, task workbenchTask)
 			s.finishWorkbench(ctx, task, "needs_review", "subscription", "subscription_readback_required", false)
 			return
 		}
-		if plan["existing"] != true {
+		if member.Region == "US" {
+			if err := s.ensureWorkbenchUSSubscription(ctx, task, account, plan["existing"] == true); err != nil {
+				state := "needs_review"
+				switch err.Error() {
+				case "gift_pool_empty", "subscription_billing_required", "subscription_auth_required", "subscription_disabled", "subscription_balance_insufficient", "family_account_not_activated", "family_preflight_required", "family_not_eligible", "family_existing_membership":
+					state = "waiting"
+				}
+				s.finishWorkbench(ctx, task, state, "subscription", err.Error(), false)
+				return
+			}
+		} else if plan["existing"] != true {
 			reason := "subscription_payment_required"
 			if member.Region == "US" {
 				reason = "us_gift_card_and_subscription_verification_required"
@@ -223,5 +233,12 @@ func (s *Server) executeWorkbenchFamily(ctx context.Context, task workbenchTask)
 	var live control.Result
 	_ = s.callFor(ctx, account.Dir, "/action", control.Action{Action: "family-info"}, &live)
 	cacheSafeActionResult(account, &live)
+	var quota control.Result
+	_ = s.callFor(ctx, account.Dir, "/action", control.Action{Action: "storage-info"}, &quota)
+	cacheSafeActionResult(account, &quota)
 	s.finishWorkbench(ctx, task, "succeeded", "family-verify", "family_confirmed", false)
+	// A ready organizer unblocks only the members already bound to this group.
+	if member.Role == "organizer" {
+		_ = s.workbenchCall(ctx, map[string]any{"operation": "family_wake_members", "id": task.ID}, nil)
+	}
 }

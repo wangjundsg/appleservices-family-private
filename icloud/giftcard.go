@@ -131,7 +131,7 @@ func (s *StoreCommerceSession) giftEndpoints(ctx context.Context) (map[string]st
 	for key, path := range paths {
 		endpoint, _ := bag[key].(string)
 		if !s.giftEndpoint(endpoint, path) {
-			return nil, giftFailure("bag-endpoint")
+			return nil, giftFailure("bag-endpoint-" + key)
 		}
 		endpoints[key] = endpoint
 	}
@@ -180,6 +180,18 @@ func (a *GiftCardAttempt) readAccount(ctx context.Context) (GiftCardCheck, error
 		}
 	}
 	return check, nil
+}
+
+// ReadUSAccountCredit reads the account's own balance without consuming a card.
+func (s *StoreCommerceSession) ReadUSAccountCredit(ctx context.Context, appleID string) (GiftCardCheck, error) {
+	if s == nil || s.identity == nil || s.identity.Anonymous || !s.MatchesAccount(s.identity.DSID) || strings.Split(s.identity.StoreFront, "-")[0] != "143441" {
+		return GiftCardCheck{}, giftFailure("storefront-mismatch")
+	}
+	endpoints, err := s.giftEndpoints(ctx)
+	if err != nil {
+		return GiftCardCheck{}, err
+	}
+	return (&GiftCardAttempt{session: s, appleID: appleID, endpoints: endpoints}).readAccount(ctx)
 }
 
 // PrepareGiftCard only reads account/code details. The declared card country

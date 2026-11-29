@@ -78,7 +78,7 @@ func TestMailBridgeOnlyExportsReadyFamilyAccounts(t *testing.T) {
 	if _, err := writeFamilyCache(account, family); err != nil {
 		t.Fatal(err)
 	}
-	if !s.mailBridgeReady(account) {
+	if !s.mailBridgeEligible(account) {
 		t.Fatal("ready account not eligible")
 	}
 	// A live legacy worker with cached healthy data still cannot promise new IPC.
@@ -88,7 +88,7 @@ func TestMailBridgeOnlyExportsReadyFamilyAccounts(t *testing.T) {
 		json.NewEncoder(w).Encode(control.View{Status: data, CodeReady: true})
 	}))
 	write("control.json", control.Record{PID: os.Getpid(), URL: legacy.URL, Token: controller.Record.Token})
-	if ready, reason := s.mailBridgeStatus(account); ready || reason != "worker_upgrade_required" {
+	if ready, reason := s.mailBridgeEligibility(account); ready || reason != "worker_upgrade_required" {
 		t.Fatal("legacy capabilities accepted")
 	}
 	legacy.Close()
@@ -100,25 +100,34 @@ func TestMailBridgeOnlyExportsReadyFamilyAccounts(t *testing.T) {
 	if _, err := writeFamilyCache(account, family); err != nil {
 		t.Fatal(err)
 	}
-	if s.mailBridgeReady(account) {
+	if s.mailBridgeEligible(account) {
 		t.Fatal("account without sharing exported")
 	}
 	family.StorageParticipating = true
 	write("family-status.json", familyCacheRecord{Version: familyCacheVersion, AccountID: account.ID, CheckedAt: time.Now().Add(-time.Hour), Family: *family})
 	write("cn-family-job.json", cnFamilyJob{Account: account.ID, Organizer: "mother", State: "completed"})
-	if s.mailBridgeReady(account) {
+	if s.mailBridgeEligible(account) {
 		t.Fatal("stale cache with historical receipt exported")
 	}
 	if _, err := writeFamilyCache(account, family); err != nil {
 		t.Fatal(err)
 	}
 	write("storage-status.json", storageCacheRecord{Version: 1, AccountID: account.ID, CheckedAt: time.Now().Add(-time.Hour), Storage: &icloud.StorageInfo{TotalBytes: 50 << 30}})
-	if s.mailBridgeReady(account) {
+	if s.mailBridgeEligible(account) {
 		t.Fatal("stale quota exported")
 	}
 	writeStorageCache(account, &icloud.StorageInfo{TotalBytes: 50 << 30})
 	write("runtime.json", Status{PID: os.Getpid(), Running: true, Authenticated: false})
-	if s.mailBridgeReady(account) {
+	if s.mailBridgeEligible(account) {
 		t.Fatal("unauthenticated device exported")
+	}
+	// Explicit handoff can use this device's independent local code capability;
+	// importing never authorizes an unready or different device.
+	if ready, reason := s.mailBridgeExportEligibility(account, true); !ready {
+		t.Fatalf("manual local-code handoff rejected: %s", reason)
+	}
+	controller.SetReady(false)
+	if ready, _ := s.mailBridgeExportEligibility(account, true); ready {
+		t.Fatal("manual handoff accepted without a ready local code")
 	}
 }

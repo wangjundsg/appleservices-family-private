@@ -17,7 +17,9 @@ test('workbench six pages use real API contracts, credentials, ordered resources
       const body=text?JSON.parse(text):null;calls.push({url:req.url,body});res.setHeader('Content-Type','application/json');
       if(body?.action==='countries'&&body.provider==='hero'&&heroGate){onHeroRequest();await heroGate;}
       let result={};
-      if(req.url==='/api/workbench/accounts')result=accounts;
+      if(req.url.startsWith('/api/workbench/accounts?'))result={items:accounts,page:1,size:20,total:accounts.length,pages:1};
+      else if(req.url==='/api/workbench/gifts')result=[];
+      else if(req.url==='/api/workbench/accounts')result=accounts;
       else if(req.url==='/api/workbench/batches')result=body?{id:'created-batch'}:[batch];
       else if(req.url==='/api/workbench/profile')result=body?Object.assign(profile,body.profile):profile;
       else if(req.url==='/api/workbench/families')result=[];
