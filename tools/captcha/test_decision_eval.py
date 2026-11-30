@@ -4,7 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from PIL import Image
-from decision_eval import accepted, audit, load_truth, metrics, threshold_for, truth_metrics
+from decision_eval import accepted, audit, edit_distance, load_truth, metrics, threshold_for, truth_metrics
 
 
 class DecisionEvaluationTests(unittest.TestCase):
@@ -23,6 +23,7 @@ class DecisionEvaluationTests(unittest.TestCase):
             loaded = load_truth(truth, [root])
             result = truth_metrics(loaded, [{'text': 'AB3D', 'score': .9}, {'text': 'XXXX', 'score': .2}], .5, 1)
             self.assertEqual(result['ocr_full_string_accuracy'], 1)
+            self.assertEqual(result['character_error_rate'], 0)
             self.assertEqual(result['refresh_recall'], 1)
             self.assertEqual(result['handleable_proportion'], 1)
 
@@ -33,10 +34,12 @@ class DecisionEvaluationTests(unittest.TestCase):
         self.assertTrue(accepted(clear[0], threshold)); self.assertFalse(accepted(bad[0], threshold))
         result = metrics([{'label': 'AB3D'}, {'label': 'RIGHT'}], clear, bad, threshold, 1)
         self.assertEqual(result['ocr_full_string_correct'], 1)
+        self.assertAlmostEqual(result['character_error_rate'], 5 / 9)
         self.assertEqual(result['handled_correctly'], 3)
         constrained, limit = threshold_for(clear, bad, .25)
         self.assertEqual(limit, .25)
         self.assertTrue(accepted(clear[0], constrained))
+        self.assertEqual(edit_distance('ABC', 'ADC'), 1)
 
     def test_audit_rejects_cross_dataset_hash_overlap(self):
         with tempfile.TemporaryDirectory() as folder:

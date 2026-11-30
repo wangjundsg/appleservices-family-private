@@ -115,9 +115,9 @@ def audit(primary, independent):
         'independent': independent_report, 'independent_overlap_count': 0}
 
 
-def predict(model_dir, rows, batch_size):
+def predict(model_dir, rows, batch_size, model_name='PP-OCRv6_small_rec'):
     from paddleocr import TextRecognition
-    model = TextRecognition(model_name='PP-OCRv6_small_rec', model_dir=str(Path(model_dir).resolve()), device='cpu')
+    model = TextRecognition(model_name=model_name, model_dir=str(Path(model_dir).resolve()), device='cpu')
     started = time.monotonic()
     outputs = list(model.predict(input=[row['image'] for row in rows], batch_size=batch_size))
     elapsed = time.monotonic() - started
@@ -134,6 +134,17 @@ def predict(model_dir, rows, batch_size):
 
 def accepted(prediction, threshold):
     return bool(VALID_LABEL.fullmatch(prediction['text'])) and prediction['score'] >= threshold
+
+
+def edit_distance(left, right):
+    previous = list(range(len(right) + 1))
+    for left_index, left_character in enumerate(left, 1):
+        current = [left_index]
+        for right_index, right_character in enumerate(right, 1):
+            current.append(min(current[-1] + 1, previous[right_index] + 1,
+                               previous[right_index - 1] + (left_character != right_character)))
+        previous = current
+    return previous[-1]
 
 
 def threshold_for(clear, unreadable, max_clear_false_refresh=None):
@@ -159,11 +170,16 @@ def metrics(clear_rows, clear_predictions, unreadable_predictions, threshold, se
     keep = [accepted(item, threshold) for item in clear_predictions]
     exact = [item['text'].casefold() == row['label'].casefold()
              for row, item in zip(clear_rows, clear_predictions)]
+    character_errors = sum(edit_distance(item['text'].casefold(), row['label'].casefold())
+                           for row, item in zip(clear_rows, clear_predictions))
+    truth_characters = sum(len(row['label']) for row in clear_rows)
     refresh = [not accepted(item, threshold) for item in unreadable_predictions]
     correct_outcomes = sum(a and b for a, b in zip(keep, exact)) + sum(refresh)
     total = len(clear_rows) + len(unreadable_predictions)
     return {'threshold': threshold, 'ocr_full_string_correct': sum(exact), 'ocr_clear_images': len(exact),
-        'ocr_full_string_accuracy': sum(exact) / len(exact), 'refresh_recall': sum(refresh) / len(refresh),
+        'ocr_full_string_accuracy': sum(exact) / len(exact),
+        'character_error_rate': character_errors / truth_characters,
+        'refresh_recall': sum(refresh) / len(refresh),
         'clear_false_refresh_rate': 1 - sum(keep) / len(keep),
         'accepted_clear_correct': sum(a and b for a, b in zip(keep, exact)),
         'handled_correctly': correct_outcomes, 'decision_images': total,
@@ -180,11 +196,12 @@ def truth_metrics(rows, predictions, threshold, seconds):
     return result
 
 
-def evaluate_model(model_dir, groups, independent_roots, batch_size, truth_rows=None):
+def evaluate_model(model_dir, groups, independent_roots, batch_size, truth_rows=None,
+                   model_name='PP-OCRv6_small_rec'):
     unreadable = sorted(groups['unreadable'], key=lambda row: row['sha256'])
     calibration_bad, test_bad = unreadable[:-25], unreadable[-25:]
     work = groups['validation'] + groups['test'] + calibration_bad + test_bad
-    predictions, elapsed = predict(model_dir, work, batch_size)
+    predictions, elapsed = predict(model_dir, work, batch_size, model_name)
     sizes = [len(groups['validation']), len(groups['test']), len(calibration_bad), len(test_bad)]
     offsets, chunks = 0, []
     for size in sizes:
@@ -202,17 +219,18 @@ def evaluate_model(model_dir, groups, independent_roots, batch_size, truth_rows=
                         elapsed * (sizes[1] + sizes[3]) / len(work))}
     result['model_dir'] = str(Path(model_dir).resolve())
     result['model_files_sha256'] = {path.name: file_sha(path) for path in Path(model_dir).glob('*') if path.is_file()}
+    result['model_size_bytes'] = sum(path.stat().st_size for path in Path(model_dir).glob('*') if path.is_file())
     result['independent'] = []
     for root in independent_roots:
         hashes, _ = manifest_hashes(root)
         rows = [{'image': str((Path(root) / (digest + '.jpg')).resolve()), 'sha256': digest} for digest in sorted(hashes)]
-        preds, independent_seconds = predict(model_dir, rows, batch_size)
+        preds, independent_seconds = predict(model_dir, rows, batch_size, model_name)
         result['independent'].append({'root': str(Path(root).resolve()), 'images': len(rows),
             'accepted': sum(accepted(item, threshold) for item in preds),
             'seconds': independent_seconds, 'accuracy': None,
             'truth_status': 'human_truth_available' if truth_rows else 'not_human_confirmed'})
     if truth_rows:
-        predictions, truth_seconds = predict(model_dir, truth_rows, batch_size)
+        predictions, truth_seconds = predict(model_dir, truth_rows, batch_size, model_name)
         result['independent_truth'] = {
             'balanced': truth_metrics(truth_rows, predictions, threshold, truth_seconds),
             'low_false_refresh': truth_metrics(truth_rows, predictions, low_false_refresh_threshold, truth_seconds)}
@@ -225,6 +243,8 @@ def main():
     parser.add_argument('--independent', action='append', default=[])
     parser.add_argument('--current-model', required=True)
     parser.add_argument('--candidate-model', required=True)
+    parser.add_argument('--current-model-name', default='PP-OCRv6_small_rec')
+    parser.add_argument('--candidate-model-name', default='PP-OCRv6_small_rec')
     parser.add_argument('--human-truth', help='confirmed independent truth CSV; must cover every independent image')
     parser.add_argument('--out', required=True)
     parser.add_argument('--batch-size', type=int, default=32)
@@ -232,8 +252,10 @@ def main():
     groups, inventory = audit(args.dataset, args.independent)
     truth = load_truth(args.human_truth, args.independent) if args.human_truth else None
     if truth: inventory['human_truth_sha256'] = file_sha(args.human_truth)
-    current = evaluate_model(args.current_model, groups, args.independent, args.batch_size, truth)
-    candidate = evaluate_model(args.candidate_model, groups, args.independent, args.batch_size, truth)
+    current = evaluate_model(args.current_model, groups, args.independent, args.batch_size, truth,
+                             args.current_model_name)
+    candidate = evaluate_model(args.candidate_model, groups, args.independent, args.batch_size, truth,
+                               args.candidate_model_name)
     improved = (candidate['test']['ocr_full_string_accuracy'] > current['test']['ocr_full_string_accuracy']
                 and candidate['test']['handleable_proportion'] > current['test']['handleable_proportion'])
     report = {'inventory': inventory, 'refresh_split': {'calibration': 124, 'test': 25},

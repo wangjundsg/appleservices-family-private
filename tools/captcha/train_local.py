@@ -73,7 +73,7 @@ def confirmed_split(dataset, label_file):
             if row.get('label_verified', '').lower() != 'true' or row.get('status') != 'accepted':
                 raise ValueError('split_contains_unconfirmed_sample')
             label = row.get('label', '')
-            if not re.fullmatch(r'[A-Za-z0-9]{4,6}', label):
+            if not re.fullmatch(r'[A-Za-z0-9]{4,7}', label):
                 raise ValueError('confirmed_label_invalid')
             image = (dataset / row['file']).resolve()
             if not image.is_relative_to(dataset):
@@ -136,8 +136,17 @@ def evaluation_metrics(log):
     return {key: float(value) for key, value in values.items()}
 
 
+def source_revision(source):
+    marker = Path(source) / 'SOURCE_COMMIT'
+    if marker.is_file():
+        return marker.read_text(encoding='utf-8').strip()
+    return subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
+
+
 def prepare(dataset, source, pretrained, out, epochs, pseudo_labels=None, train_labels=None,
-            validation_labels=None, test_labels=None, batch_size=8):
+            validation_labels=None, test_labels=None, batch_size=8, cpu_threads=2,
+            learning_rate=0.0001, device='cpu',
+            model_config='configs/rec/PP-OCRv6/PP-OCRv6_small_rec.yml'):
     import yaml
     if bool(train_labels) != bool(validation_labels):
         raise ValueError('train_and_validation_labels_required_together')
@@ -149,9 +158,18 @@ def prepare(dataset, source, pretrained, out, epochs, pseudo_labels=None, train_
         raise ValueError('epochs_must_be_1_to_100')
     if not 1 <= batch_size <= 128:
         raise ValueError('batch_size_must_be_1_to_128')
+    if not 1 <= cpu_threads <= 16:
+        raise ValueError('cpu_threads_must_be_1_to_16')
+    if not 0 < learning_rate <= 0.01:
+        raise ValueError('learning_rate_must_be_positive_and_at_most_0.01')
+    if device not in ('cpu', 'gpu'):
+        raise ValueError('device_must_be_cpu_or_gpu')
     source, pretrained, out = [Path(value).resolve() for value in (source, pretrained, out)]
     if not pretrained.is_file(): raise ValueError('pretrained_weights_missing')
-    with (source / 'configs/rec/PP-OCRv6/PP-OCRv6_small_rec.yml').open(encoding='utf-8') as handle:
+    config_path = (source / model_config).resolve()
+    if not config_path.is_relative_to(source) or not config_path.is_file():
+        raise ValueError('model_config_outside_source_or_missing')
+    with config_path.open(encoding='utf-8') as handle:
         config = yaml.safe_load(handle)
     out.mkdir(parents=True, exist_ok=False)
     split_rows = [('train', train), ('validation', validation)]
@@ -159,12 +177,12 @@ def prepare(dataset, source, pretrained, out, epochs, pseudo_labels=None, train_
         split_rows.append(('test', test))
     for name, rows in split_rows:
         (out / f'{name}.txt').write_text(''.join(f"{row['image']}\t{row['label']}\n" for row in rows), encoding='utf-8')
-    config['Global'].update(use_gpu=False, distributed=False, epoch_num=epochs, seed=20261127,
+    config['Global'].update(use_gpu=(device == 'gpu'), distributed=False, epoch_num=epochs, seed=20261127,
         pretrained_model=pretrained.as_posix(), checkpoints=None, use_visualdl=False,
         save_model_dir=(out / 'weights').as_posix(), save_epoch_step=epochs,
         eval_batch_step=[0, max(1, len(train) // batch_size)], print_batch_step=10, log_smooth_window=10,
         character_dict_path=(source / config['Global']['character_dict_path']).as_posix())
-    config['Optimizer']['lr'].update(learning_rate=0.0001, warmup_epoch=0)
+    config['Optimizer']['lr'].update(learning_rate=learning_rate, warmup_epoch=0)
     config['Metric'].update(is_filter=False, ignore_space=False, ignore_case=True)
     # Preserve the pretrained recipe's RecConAug/RecAug and dictionary/head shapes.
     config['Train']['dataset'].update(data_dir=Path(dataset).resolve().as_posix(),
@@ -180,9 +198,12 @@ def prepare(dataset, source, pretrained, out, epochs, pseudo_labels=None, train_
     config_file.write_text(yaml.safe_dump(config, allow_unicode=True, sort_keys=False), encoding='utf-8')
     report = {'train_images': len(train), 'validation_images': len(validation),
         'test_images': len(test or []), 'epochs': epochs, 'batch_size': batch_size,
+        'cpu_threads': cpu_threads, 'learning_rate': learning_rate, 'device': device,
+        'model_config': config_path.relative_to(source).as_posix(),
+        'model_name': config['Global'].get('model_name'),
         'experimental_only': True, 'case_sensitive': False, 'training_target_case': 'upper',
         'pretrained_sha256': hashlib.sha256(pretrained.read_bytes()).hexdigest(),
-        'source_commit': subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()}
+        'source_commit': source_revision(source)}
     report['training_program_sha256'] = windows_loader_fix(source)
     report['training_metric_sha256'] = case_metric_fix(source)
     (out / 'summary.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
@@ -195,17 +216,24 @@ def main():
         parser.add_argument('--' + name, required=True)
     parser.add_argument('--epochs', type=int, default=3)
     parser.add_argument('--batch-size', type=int, default=8)
+    parser.add_argument('--cpu-threads', type=int, default=2)
+    parser.add_argument('--learning-rate', type=float, default=0.0001)
+    parser.add_argument('--device', choices=('cpu', 'gpu'), default='cpu')
+    parser.add_argument('--model-config', default='configs/rec/PP-OCRv6/PP-OCRv6_small_rec.yml')
     parser.add_argument('--pseudo-labels', help='optional API candidate CSV; never used as validation truth')
     parser.add_argument('--train-labels', help='confirmed training CSV inside dataset')
     parser.add_argument('--validation-labels', help='confirmed validation CSV inside dataset')
     parser.add_argument('--test-labels', help='confirmed test CSV inside dataset')
     args = parser.parse_args()
     config, report = prepare(args.dataset, args.source, args.pretrained, args.out, args.epochs,
-        args.pseudo_labels, args.train_labels, args.validation_labels, args.test_labels, args.batch_size)
+        args.pseudo_labels, args.train_labels, args.validation_labels, args.test_labels,
+        args.batch_size, args.cpu_threads, args.learning_rate, args.device, args.model_config)
     out, source = Path(args.out).resolve(), Path(args.source).resolve()
-    env = dict(os.environ, OMP_NUM_THREADS='2', MKL_NUM_THREADS='2', OPENBLAS_NUM_THREADS='2',
-               CUDA_VISIBLE_DEVICES='', FLAGS_paddle_num_threads='2', PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK='True',
+    threads = str(args.cpu_threads)
+    env = dict(os.environ, OMP_NUM_THREADS=threads, MKL_NUM_THREADS=threads, OPENBLAS_NUM_THREADS=threads,
+               FLAGS_paddle_num_threads=threads, PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK='True',
                NO_ALBUMENTATIONS_UPDATE='1', PYTHONIOENCODING='utf-8')
+    if args.device == 'cpu': env['CUDA_VISIBLE_DEVICES'] = ''
     stages = [('baseline', 'eval.py', []), ('train', 'train.py', []),
               ('validation', 'eval.py', ['-o', f'Global.pretrained_model={(out / "weights/latest").as_posix()}'])]
     if args.test_labels:

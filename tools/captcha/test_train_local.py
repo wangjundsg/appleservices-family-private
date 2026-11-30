@@ -5,10 +5,15 @@ import tempfile
 import unittest
 from PIL import Image
 from train_local import (confirmed_samples, explicit_splits, evaluation_metrics,
-                         windows_loader_fix, case_metric_fix)
+                         windows_loader_fix, case_metric_fix, source_revision)
 
 
 class DatasetTests(unittest.TestCase):
+    def test_source_revision_uses_handoff_marker_without_git_metadata(self):
+        with tempfile.TemporaryDirectory() as folder:
+            marker = Path(folder) / 'SOURCE_COMMIT'; marker.write_text('abc123\n')
+            self.assertEqual(source_revision(folder), 'abc123')
+
     def test_explicit_splits_preserve_groups_and_reject_overlap(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder); rows = []
@@ -25,6 +30,18 @@ class DatasetTests(unittest.TestCase):
                 writer = csv.DictWriter(handle, fieldnames=list(rows[0])); writer.writeheader(); writer.writerow(rows[0])
             with self.assertRaisesRegex(ValueError, 'split_hash_overlap'):
                 explicit_splits(root, 'train.csv', 'validation.csv', 'test.csv')
+
+    def test_explicit_split_accepts_public_seven_character_label(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for i, name in enumerate(('train.csv', 'validation.csv')):
+                image = root / f'{i}.png'; Image.new('RGB', (16, 8), (i * 50, 0, 0)).save(image)
+                row = {'file': image.name, 'label': 'aB3dE7x', 'label_verified': 'true',
+                    'sha256': hashlib.sha256(image.read_bytes()).hexdigest(), 'status': 'accepted'}
+                with (root / name).open('w', newline='', encoding='utf-8') as handle:
+                    writer = csv.DictWriter(handle, fieldnames=list(row)); writer.writeheader(); writer.writerow(row)
+            groups = explicit_splits(root, 'train.csv', 'validation.csv')
+            self.assertEqual([group[0]['label'] for group in groups], ['AB3DE7X'] * 2)
 
     def test_empty_evaluation_is_not_a_valid_baseline(self):
         with self.assertRaisesRegex(ValueError, 'processed_no_images'):
