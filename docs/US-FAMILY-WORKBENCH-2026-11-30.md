@@ -68,3 +68,13 @@ UI 沿用当前深色底、蓝色操作、紧凑表格和系统字体；以母�
 - 同一部署 helper、同一真实 IPv4 传输、同一匹配 bag 路径：首次认证 HTTP 200 要求 2FA；提交本账号本机设备码后 HTTP 302 跳转至 Apple 返回的 pod，再得到 HTTP 200 / `failureType=5005, m-allowed=false`，未取得 passwordToken。
 - 对照证明该调用链能够进入账号级验证，不支持把原母号的空体 204 一概归为未接受条款或未走设备接口。5005 与仓库历史首次媒体初始化案例相同，但当前响应没有返回审核页面或明确原因，不能仅凭错误码断言缺少条款，也不能编造初始化参数提交。
 - 对照任务未购买、未兑换、未修改账号地区。美区充值、取消续费与家庭真实验收仍未完成。
+
+### 2026-12-01 新会话与兑换接口对照
+
+- 用户确认三张 iPhone 兑换入口截图来自其个人账号，并非工作台验收母号；截图仅证明页面功能，不能用于验收母号的首次商店登录或充值结果。
+- 默认购买 skill 的商店 GUID 来自本机物理网卡，认证客户端为 Configurator；账号 iCloud 的 Mac/ADI 身份仍保留。不能将两者笼统描述为同一 Mac 设备会话，也未证明这一差异导致 401。
+- 私有官方网页响应 `/account/information/sections` 的 `cachedData.accountBalance` 明确为 `US$ 0.00`，不是前端用空值补零。原生登录响应的 `creditDisplay` 为空，原始数字字段单位含义未核实，不作为余额使用。
+- 旧会话重新查询出现 401 后，原母号通过原生认证取得新会话且账号绑定通过。新会话 GraphQL 查询成功匹配账号，`balance=null`、`balanceWithFreeContentCredit` 为空字符串。
+- 用同一新会话向旧版 `/WebObjects/MZFinance.woa/wa/redeemCodeSrv` 提交不含卡码的认证检查，返回 `MZFreeProductCode.NoSuch`，不再是 `RedeemCodeSrvLoginRequired`。该检查没有提交任何卡码，不是充值行为或充值成功证据。
+- 同一新会话向现代 `/commerce/codeDetails` 进行绑定卡的只读 PreRedeem，仍为 HTTP 401 / authentication。这一对照支持继续定位接口与认证上下文的匹配，不能统一解释成账号未登录或条款未接受。
+- Apple 公开前端的现代网络层使用 `AMSNetworkAction`，兑换调用带 `usePrimaryKeychain`；本适配器仅重建 HTTP 请求尚不足以证明等价。没有据此猜测认证字段、放宽余额/成功判定或改用旧接口提交卡码。
