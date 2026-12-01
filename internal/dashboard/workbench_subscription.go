@@ -163,11 +163,13 @@ func (s *Server) ensureWorkbenchUSSubscription(ctx context.Context, task workben
 		}
 		check, _ := entry["check"].(map[string]any)
 		balance, known := check["balance_minor"].(float64)
-		if !known || check["balance_known"] != true {
-			return errors.New("subscription_balance_unconfirmed")
+		known = known && check["balance_known"] == true
+		if known {
+			_ = s.workbenchCall(ctx, map[string]any{"operation": "commerce_update", "id": task.ID, "state": "balance_verified", "balance": int64(balance)}, nil)
 		}
-		_ = s.workbenchCall(ctx, map[string]any{"operation": "commerce_update", "id": task.ID, "state": "balance_verified", "balance": int64(balance)}, nil)
-		if balance < 99 {
+		// The family task authorizes one bound card. Unknown credit is not zero;
+		// only the redemption receipt plus fresh balance can admit the purchase.
+		if !known || balance < 99 {
 			var card struct {
 				Code  string `json:"code"`
 				State string `json:"state"`
@@ -176,6 +178,9 @@ func (s *Server) ensureWorkbenchUSSubscription(ctx context.Context, task workben
 				return err
 			}
 			if card.State == "redeemed" {
+				if !known {
+					return errors.New("subscription_balance_unconfirmed")
+				}
 				return errors.New("subscription_balance_insufficient")
 			}
 			if card.State != "bound" {

@@ -7,12 +7,14 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/Laky-64/appleservices/internal/privatefs"
 	"howett.net/plist"
 )
 
@@ -41,6 +43,7 @@ type GiftCardAttempt struct {
 	endpoints map[string]string
 	check     GiftCardCheck
 	submitted atomic.Bool
+	legacy    bool
 }
 
 var giftCodePattern = regexp.MustCompile(`^X[A-Z0-9]{15}$`)
@@ -78,6 +81,8 @@ func (s *StoreCommerceSession) giftRequest(ctx context.Context, endpoint string,
 	var encoded []byte
 	if bag {
 		method = http.MethodGet
+	} else if form, ok := body.(url.Values); ok {
+		encoded = []byte(form.Encode())
 	} else {
 		var err error
 		encoded, err = json.Marshal(body)
@@ -100,6 +105,22 @@ func (s *StoreCommerceSession) giftRequest(ctx context.Context, endpoint string,
 		s.identity.setHeaders(req)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json")
+		if _, ok := body.(url.Values); ok {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("User-Agent", storeSAPUserAgent)
+		}
+	}
+	// Explicit diagnostics retain the one-shot receipt privately, never in logs.
+	var evidence *os.File
+	if dir := os.Getenv("APPLESERVICES_STORE_AUTH_DIAGNOSTIC_DIR"); dir != "" && strings.HasSuffix(req.URL.Path, "/redeemCodeSrv") {
+		if err := privatefs.EnsureDir(dir); err != nil {
+			return nil, giftFailure("private-receipt")
+		}
+		evidence, err = os.CreateTemp(dir, "gift-receipt-*.private.json")
+		if err != nil {
+			return nil, giftFailure("private-receipt")
+		}
+		defer evidence.Close()
 	}
 	client := *s.client
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -111,6 +132,11 @@ func (s *StoreCommerceSession) giftRequest(ctx context.Context, endpoint string,
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxStoreBagBytes+1))
 	if err != nil || len(data) > maxStoreBagBytes {
 		return nil, giftFailure("response-size")
+	}
+	if evidence != nil {
+		if json.NewEncoder(evidence).Encode(map[string]any{"http": resp.StatusCode, "body": data}) != nil || evidence.Sync() != nil {
+			return nil, giftFailure("private-receipt")
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, &StorageError{Stage: "gift-card-response", HTTPStatus: resp.StatusCode}
@@ -245,13 +271,43 @@ func (a *GiftCardAttempt) Check() GiftCardCheck {
 	return check
 }
 
+// PrepareLegacyGiftCard uses the authenticated native form endpoint. Modern
+// codeDetails requires a different AMS context and is not a prerequisite here.
+// No code is sent until Submit, after the caller preserves its durable intent.
+func (s *StoreCommerceSession) PrepareLegacyGiftCard(ctx context.Context, appleID, country, code string) (*GiftCardAttempt, error) {
+	code = strings.ToUpper(strings.TrimSpace(code))
+	if country != "US" || !giftCodePattern.MatchString(code) || appleID == "" {
+		return nil, giftFailure("code-or-country")
+	}
+	check, err := s.ReadUSAccountCredit(ctx, appleID)
+	if err != nil {
+		return nil, err
+	}
+	host := "buy.itunes.apple.com"
+	if s.identity.Pod != "" {
+		host = "p" + s.identity.Pod + "-buy.itunes.apple.com"
+	}
+	endpoint := "https://" + host + "/WebObjects/MZFinance.woa/wa/redeemCodeSrv"
+	if s.identity.GUID == "" || !s.giftEndpoint(endpoint, "/WebObjects/MZFinance.woa/wa/redeemCodeSrv") {
+		return nil, giftFailure("session")
+	}
+	return &GiftCardAttempt{session: s, appleID: appleID, code: code, check: check, legacy: true,
+		endpoints: map[string]string{"redeemCodeSrv": endpoint, "accountSummaryGraphQL": "https://buy.itunes.apple.com/account/v1/summary/graphql"}}, nil
+}
+
+// A separately authorized card can be credited without knowing the old balance.
+// Unknown is never zero; success still requires a receipt and fresh balance.
+func (a *GiftCardAttempt) CanSubmit() bool {
+	return a != nil && (a.check.BalanceKnown || a.legacy)
+}
+
 // Submit never follows replay, national-ID, terms, or payment dialogs. Such
 // responses need their own verified continuation before resuming this flow.
 func (a *GiftCardAttempt) Submit(ctx context.Context) (*GiftCardResult, error) {
 	if a == nil || a.session == nil {
 		return nil, giftFailure("session")
 	}
-	if !a.check.BalanceKnown {
+	if !a.CanSubmit() {
 		return nil, giftFailure("balance-unconfirmed")
 	}
 	if !a.submitted.CompareAndSwap(false, true) {
@@ -259,10 +315,15 @@ func (a *GiftCardAttempt) Submit(ctx context.Context) (*GiftCardResult, error) {
 	}
 	code := a.code
 	a.code = ""
-	data, submitErr := a.session.giftRequest(ctx, a.endpoints["redeemCodeSrv"], map[string]any{
+	var body any = map[string]any{
 		"code": code, "guid": a.session.identity.GUID, "response-content-type": "application/json",
 		"isSplitAccount": false, "cameraRecognizedCode": false,
-	}, false)
+	}
+	if a.legacy {
+		body = url.Values{"code": {code}, "guid": {a.session.identity.GUID}, "dsPersonId": {a.session.identity.DSID},
+			"response-content-type": {"application/json"}, "cameraRecognizedCode": {"false"}, "has4GBLimit": {"false"}}
+	}
+	data, submitErr := a.session.giftRequest(ctx, a.endpoints["redeemCodeSrv"], body, false)
 	result := &GiftCardResult{State: "unknown", BalanceMinor: a.check.BalanceMinor}
 	// A fresh read is required even after timeout; neither HTTP 200 nor an
 	// increased balance alone proves this particular code was redeemed.
@@ -293,7 +354,7 @@ func (a *GiftCardAttempt) Submit(ctx context.Context) (*GiftCardResult, error) {
 	}
 	credit, creditOK := giftUSDMinor(receipt.Redeemed.Money)
 	total, totalOK := giftUSDMinor(receipt.Total.Money)
-	if readErr != nil || !after.BalanceKnown || !creditOK || !totalOK || credit <= 0 || total != after.BalanceMinor || after.BalanceMinor-a.check.BalanceMinor != credit {
+	if readErr != nil || !after.BalanceKnown || !creditOK || !totalOK || credit <= 0 || total < credit || total != after.BalanceMinor || (a.check.BalanceKnown && after.BalanceMinor-a.check.BalanceMinor != credit) {
 		return result, giftFailure("credit-not-verified")
 	}
 	result.State, result.CreditMinor = "credited", credit

@@ -6,6 +6,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -267,5 +269,100 @@ func TestUSBalanceUnknownIsNotZeroOrRedemptionPermission(t *testing.T) {
 	var failure *StorageError
 	if !errors.As(err, &failure) || failure.Stage != "gift-card-balance-unconfirmed" || f.redemptions != 0 {
 		t.Fatal("unknown balance allowed redemption")
+	}
+}
+
+func TestLegacyGiftUsesBoundFormWithoutModernPreflight(t *testing.T) {
+	for _, unknownAfter := range []bool{false, true} {
+		f := newGiftFixture()
+		f.emptyBalance = true
+		session := f.session(t)
+		base := session.client.Transport
+		writes := 0
+		session.client.Transport = testStoreTransport(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path == "/commerce/codeDetails" {
+				t.Fatal("legacy route depends on modern authentication")
+			}
+			if req.URL.Path != "/WebObjects/MZFinance.woa/wa/redeemCodeSrv" {
+				return base.RoundTrip(req)
+			}
+			writes++
+			if req.URL.Host != "buy.itunes.apple.com" || req.URL.RawQuery != "" || req.Method != "POST" || req.Header.Get("Content-Type") != "application/x-www-form-urlencoded" {
+				t.Fatal("unsafe legacy request")
+			}
+			if err := req.ParseForm(); err != nil {
+				t.Fatal(err)
+			}
+			if req.Form.Get("code") != testGiftCode || req.Form.Get("dsPersonId") != "test-dsid" || req.Form.Get("guid") != "TEST-GUID" || req.Header.Get("X-Token") != "test-token" {
+				t.Fatal("lost binding")
+			}
+			if !unknownAfter {
+				f.redemptions++
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(f.receipt)), Request: req}, nil
+		})
+		a, err := session.PrepareLegacyGiftCard(context.Background(), f.account, "US", testGiftCode)
+		if err != nil || writes != 0 || a.Check().BalanceKnown || !a.CanSubmit() {
+			t.Fatalf("legacy preparation: %v", err)
+		}
+		result, err := a.Submit(context.Background())
+		if unknownAfter {
+			if err == nil || result.State != "unknown" {
+				t.Fatal("unknown readback reported success")
+			}
+		} else if err != nil || result.State != "credited" || result.CreditMinor != 100 {
+			t.Fatalf("credit not verified: %v", err)
+		}
+		if _, err := a.Submit(context.Background()); err == nil || writes != 1 {
+			t.Fatal("legacy code replayed")
+		}
+	}
+}
+
+func TestLegacyGiftRetainsPrivateReceiptAndRejectsReplay(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("APPLESERVICES_STORE_AUTH_DIAGNOSTIC_DIR", dir)
+	f := newGiftFixture()
+	s := f.session(t)
+	base := s.client.Transport
+	writes := 0
+	s.client.Transport = testStoreTransport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path != "/WebObjects/MZFinance.woa/wa/redeemCodeSrv" {
+			return base.RoundTrip(req)
+		}
+		writes++
+		return &http.Response{StatusCode: 401, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"error":"authentication"}`)), Request: req}, nil
+	})
+	a, err := s.PrepareLegacyGiftCard(context.Background(), f.account, "US", testGiftCode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := a.Submit(context.Background())
+	if err == nil || result.State != "unknown" {
+		t.Fatal("rejection became credit")
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, "gift-receipt-*.private.json"))
+	if len(files) != 1 {
+		t.Fatal("missing one-shot receipt")
+	}
+	data, err := os.ReadFile(files[0])
+	var saved struct {
+		HTTP int    `json:"http"`
+		Body []byte `json:"body"`
+	}
+	if err != nil || json.Unmarshal(data, &saved) != nil || saved.HTTP != 401 || string(saved.Body) != `{"error":"authentication"}` || strings.Contains(string(data), testGiftCode) {
+		t.Fatal("private response evidence incorrect")
+	}
+	if _, err := a.Submit(context.Background()); err == nil || writes != 1 {
+		t.Fatal("replayed rejected submission")
+	}
+}
+
+func TestLegacyGiftRejectsOtherAccountAndCountryBeforeWrite(t *testing.T) {
+	for _, tc := range []struct{ account, country string }{{"other@example.test", "US"}, {"owner@example.test", "CN"}} {
+		f := newGiftFixture()
+		if _, err := f.session(t).PrepareLegacyGiftCard(context.Background(), tc.account, tc.country, testGiftCode); err == nil || f.redemptions != 0 {
+			t.Fatal("invalid account/card binding accepted")
+		}
 	}
 }

@@ -40,7 +40,7 @@ func run() (runError error) {
 	storeCodeFile := flag.String("store-code-file", "", "owner-only file containing the latest live device code; reread on each challenged request")
 	giftFile := flag.String("gift-card-file", "", "owner-only file containing one US account-credit gift code; never pass a code on the command line")
 	giftCountry := flag.String("gift-card-country", "", "issuing country declared by the card owner; currently US only")
-	giftCheck := flag.Bool("gift-card-check-only", false, "read Store billing readiness, balance and gift-code preflight; no redemption or purchase")
+	giftCheck := flag.Bool("gift-card-check-only", false, "check native account, country and balance without sending the gift code; no redemption or purchase")
 	confirmGift := flag.Bool("confirm-gift-card", false, "redeem the supplied account-credit card once, then attempt the separately confirmed 50GB plan")
 	balanceCheck := flag.Bool("account-balance-only", false, "read the bound US account balance and billing readiness; no payment")
 	balanceFunded := flag.Bool("balance-funded-only", false, "require sufficient verified US account credit before the confirmed plan purchase")

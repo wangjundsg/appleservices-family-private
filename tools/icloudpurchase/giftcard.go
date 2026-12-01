@@ -34,7 +34,7 @@ func prepareGiftCard(ctx context.Context, commerce *icloud.StoreCommerceSession,
 		return nil, "", fmt.Errorf("invalid gift card file")
 	}
 	code := strings.ToUpper(strings.TrimSpace(string(data)))
-	a, err := commerce.PrepareGiftCard(ctx, appleID, country, code)
+	a, err := commerce.PrepareLegacyGiftCard(ctx, appleID, country, code)
 	if err != nil {
 		return nil, "", err
 	}
@@ -53,7 +53,7 @@ func redeemGiftCard(ctx context.Context, commerce *icloud.StoreCommerceSession, 
 	if err != nil {
 		return err
 	}
-	if !a.Check().BalanceKnown {
+	if !a.CanSubmit() {
 		return fmt.Errorf("gift card balance is unconfirmed; redemption not submitted")
 	}
 	// Unlike an arbitrary per-run journal, this guard survives restarting the
