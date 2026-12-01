@@ -26,6 +26,8 @@ function reason(value){return reasons[value]||value||'—';}
 Object.assign(reasons,{provider_response_invalid:'供应商报价格式暂不可用，请稍后重试',provider_transport_unknown:'供应商连接失败，请稍后重试',provider_rate_limited:'供应商查询过于频繁，请稍后重试'});
 Object.assign(reasons,{mailbox_retained:'短信未完成；邮箱已保留供下一任务优先复用',registration_email_code_timeout:'邮箱两轮各两分钟仍未收码，本任务资源不再复用',registration_phone_code_timeout:'短信两轮各两分钟仍未收码',mailbox_reuse_expired:'原邮箱已无法继续收码',mailbox_reuse_fee_required:'原邮箱免费收码期已结束',mailbox_reuse_requires_readback:'原邮箱注册结果需先核实',mailbox_reuse_binding_invalid:'原邮箱订单归属需核实',replacement_number_requires_input:'原任务在换号时停止，需核实后处理',replacement_number_acquiring:'两轮收码未到，正在获取同国家的新号码',replacement_number_ready:'新号码已绑定，继续原注册流程',replacement_binding_invalid:'换号与原订单归属不一致，需核实',replacement_limit:'已达到本任务换号次数上限'});
 Object.assign(reasons,{
+  family_auth_transport_failed:'成员登录连接中断，尚未提交加入请求。',
+  family_waiting_for_member_recovery:'等待成员登录连接恢复，尚未发起加入。',
   panel_activation_nac_failed:'NAC 激活验证连接失败，账号与设备已保留',
   panel_fresh_login_started:'正在重新密码认证并完整激活',
   panel_handoff_complete:'激活交接完成，已确认当时在线',
