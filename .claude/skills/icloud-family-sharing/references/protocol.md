@@ -99,6 +99,31 @@ Require a fresh target storage response with `isParticipatingInFamilyStorage=tru
 
 The verified Windows implementation now generates the FamilyKit 2FA code only after `RequestTrustedDeviceCode` succeeds, using the target account directory’s own `device.json`, `native-adi` profile and APS token. The code stays in process memory and is submitted to the same ephemeral session. `family-code.request` plus `family-code.handoff` remains the fallback when local generation is unavailable.
 
+## 2026-12-02 US family failure and recovery evidence
+
+An organizer's historical GSA app tokens could still read family details while
+`checkiCloudMember` returned HTTP 401, status 1, `send-invitation-only=true`, and
+"Unable to lookup email address type." Three targets had already passed their
+ephemeral password and local-device verification. Do not label those targets
+invalid, skip the check, or repeatedly authenticate them against stale organizer
+credentials. Fresh organizer GSA authentication with the same Mac identity,
+followed by an account-bound `-gsa` checkpoint, changed the same target check to
+HTTP 200 with valid account, accepted terms, and skipped payment verification.
+All five original targets then joined and independently verified 50GB sharing.
+
+The existing dashboard refreshes organizer authentication before a family write;
+standalone diagnostics must preserve that prerequisite even when its worker is
+offline. Keep old failure receipts and unresolved mutation guards. A failure
+proven to precede `addFamilyMember` may start a new authenticated attempt after
+fresh eligibility/membership reads; an ambiguous add still requires exact
+membership readback and must not be replayed.
+
+Network state changed during this diagnosis because the owner toggled TUN. GSA
+init/complete EOF, an application rejection such as -22406, and the member lookup
+401 are different observations. Scoped real IPv4 resolution and verified TLS
+compatibility do not prove that the OS TUN is bypassed. Record routing changes;
+do not change Clash, system DNS, device identity, or disable certificate checks.
+
 `addFamilyMember` has been observed committing server-side while the POST response exceeded the client deadline. On any transport error, do not replay the POST. Re-read organizer family details with a fresh bounded context and require the exact target Apple ID, then read from the target account and require `is-me=true`. Only those current reads convert an indeterminate transport result into business success.
 
 The helper’s `-safe-json` output is a single `FAMILY_STATUS_JSON=` record containing only counts, booleans, role and storage capacity. It must never include Apple IDs, names, DSIDs, family IDs, invite codes, tokens, cookies or raw responses. Dashboard and worker integrations parse only this marked record.
