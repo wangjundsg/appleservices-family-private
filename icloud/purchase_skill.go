@@ -414,7 +414,9 @@ func (s *StoreCommerceSession) skillRequest(ctx context.Context, method, endpoin
 		return nil, 0, &StorageError{Stage: "purchase-store-session"}
 	}
 	u, err := url.Parse(endpoint)
-	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" || (u.Hostname() != "speedysub.itunes.apple.com" && !validStoreCommerceURL(u)) {
+	_, billingErr := s.billingURL(endpoint, true)
+	billingFormPost := billingErr == nil && method == http.MethodPost && contentType == "application/x-www-form-urlencoded"
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Fragment != "" || (u.Hostname() != "speedysub.itunes.apple.com" && !validStoreCommerceURL(u) && !billingFormPost) {
 		return nil, 0, &StorageError{Stage: "purchase-skill-endpoint"}
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
@@ -524,6 +526,9 @@ func (s *StoreCommerceSession) SubmitSkillPurchase(ctx context.Context, info *St
 		}
 	}
 	if failure, ok := r["failureType"]; ok && fmt.Sprint(failure) != "" && fmt.Sprint(failure) != "0" {
+		if fmt.Sprint(failure) == "3017" {
+			return nil, billingFailure(r)
+		}
 		return nil, &StorageError{Stage: "purchase-skill-buy", HTTPStatus: 200, AppleCode: fmt.Sprint(failure)}
 	}
 	if dialog, ok := r["dialog"].(map[string]any); ok {
@@ -550,6 +555,9 @@ func (s *StoreCommerceSession) SubmitSkillPurchase(ctx context.Context, info *St
 		}
 	}
 	if failure, ok := r["failureType"]; ok && fmt.Sprint(failure) != "" && fmt.Sprint(failure) != "0" {
+		if fmt.Sprint(failure) == "3017" {
+			return nil, billingFailure(r)
+		}
 		return nil, &StorageError{Stage: "purchase-skill-buy", HTTPStatus: 200, AppleCode: fmt.Sprint(failure)}
 	}
 	if r["jingleDocType"] == "purchaseSuccess" && r["jingleAction"] == "purchaseProduct" && fmt.Sprint(r["status"]) == "0" {

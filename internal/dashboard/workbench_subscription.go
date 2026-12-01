@@ -23,6 +23,28 @@ func (s *Server) runWorkbenchCommerce(ctx context.Context, task workbenchTask, a
 	}
 	journal := filepath.Join(folder, step+"-"+fmt.Sprint(time.Now().UnixNano())+".jsonl")
 	base := []string{"-dir", account.Dir, "-accepted", filepath.Join(account.Dir, "icloud-accepted.json"), "-journal", journal, "-claude-skill", "-native-store"}
+	if step == "buy" {
+		var billing map[string]any
+		if err := s.workbenchCall(ctx, map[string]any{"operation": "billing_bind", "id": task.ID}, &billing); err != nil {
+			return nil, err
+		}
+		if billing != nil {
+			if billing["accountId"] != account.ID {
+				return nil, errors.New("billing_binding_invalid")
+			}
+			billing["appleId"] = account.AppleID
+			data, err := json.Marshal(billing)
+			if err != nil {
+				return nil, err
+			}
+			file := filepath.Join(folder, "billing-profile.private.json")
+			if err := os.WriteFile(file, data, 0600); err != nil {
+				return nil, err
+			}
+			defer os.Remove(file)
+			base = append(base, "-billing-profile-file", file)
+		}
+	}
 	storeSession := filepath.Join(folder, "store-session.private.json")
 	if _, err := os.Stat(storeSession); err == nil {
 		base = append(base, "-store-session-in", storeSession)
@@ -225,6 +247,12 @@ func (s *Server) ensureWorkbenchUSSubscription(ctx context.Context, task workben
 		if !prior {
 			s.commerceProgress(ctx, task, "subscription-buy")
 			rows, _ = s.runWorkbenchCommerce(ctx, task, account, "buy", "-confirm-us-50gb", "-balance-funded-only")
+			if commerceBillingRejected(rows) {
+				if err := s.workbenchCall(ctx, map[string]any{"operation": "commerce_billing_rejected", "id": task.ID}, nil); err != nil {
+					return err
+				}
+				return errors.New("subscription_billing_required")
+			}
 			if commerceReceipt(rows, "returned")["purchase-completed-and-quota-verified"] != true {
 				return errors.New("subscription_readback_required")
 			}
@@ -254,4 +282,10 @@ func (s *Server) ensureWorkbenchUSSubscription(ctx context.Context, task workben
 		}
 	}
 	return nil
+}
+
+func commerceBillingRejected(rows []map[string]any) bool {
+	row := commerceReceipt(rows, "returned")
+	sub, _ := row["subscription"].(map[string]any)
+	return row["apple-code"] == "3017" && row["quota-read-success"] == true && row["paid-bytes"] == float64(0) && sub["present"] == false
 }

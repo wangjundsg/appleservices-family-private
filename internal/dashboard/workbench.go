@@ -196,6 +196,39 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 	}
 	var request map[string]any
 	switch {
+	case path == "billing" && r.Method == "GET":
+		request = map[string]any{"operation": "billing_summary"}
+	case path == "billing" && r.Method == "POST":
+		var body struct {
+			Profiles string `json:"profiles"`
+		}
+		if !readJSONLimit(w, r, &body, 256<<10) {
+			return
+		}
+		request = map[string]any{"operation": "billing_import", "profiles": body.Profiles}
+	case path == "family-auto" && r.Method == "GET":
+		if err := s.syncWorkbenchAccounts(ctx); err != nil {
+			workbenchError(w, err)
+			return
+		}
+		request = map[string]any{"operation": "family_auto_summary"}
+	case path == "family-auto" && r.Method == "POST":
+		var body struct {
+			RequestKey string `json:"requestKey"`
+			Groups     int    `json:"groups"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		if !s.config.AllowSubscription {
+			workbenchError(w, errors.New("subscription_disabled"))
+			return
+		}
+		if err := s.syncWorkbenchAccounts(ctx); err != nil {
+			workbenchError(w, err)
+			return
+		}
+		request = map[string]any{"operation": "family_auto_start", "requestKey": body.RequestKey, "groups": body.Groups}
 	case path == "gifts" && r.Method == "GET":
 		request = map[string]any{"operation": "gift_cards"}
 	case path == "gifts" && r.Method == "POST":
@@ -472,6 +505,10 @@ func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
 		return
 	}
 	if task.Kind == "family" {
+		if task.Account == "" && task.Snapshot["_familyAuto"] != nil {
+			s.executeWorkbenchFamilyAuto(ctx, task)
+			return
+		}
 		s.executeWorkbenchFamily(ctx, task)
 		return
 	}
@@ -494,8 +531,8 @@ func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
 		cacheSafeActionResult(account, &live)
 		if live.OK {
 			var family control.Result
-			_ = s.callFor(ctx,account.Dir,"/action",control.Action{Action:"family-info"},&family)
-			cacheSafeActionResult(account,&family)
+			_ = s.callFor(ctx, account.Dir, "/action", control.Action{Action: "family-info"}, &family)
+			cacheSafeActionResult(account, &family)
 		}
 		if live.OK && live.Storage != nil && status.Running && status.Authenticated && acceptedCheckpointReady(account.Dir, account.AppleID) {
 			s.finishWorkbench(ctx, task, "succeeded", "verify", "online_confirmed", false)

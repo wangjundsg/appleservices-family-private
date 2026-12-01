@@ -4,7 +4,7 @@ import json
 import re
 import sys
 
-from workbench_store import Store
+from workbench_store import Store, encode
 from workbench_supply import provider_call, ResourceError
 
 
@@ -56,6 +56,42 @@ def public_profile(profile):
 
 def dispatch(store, request):
     operation = request['operation']
+    if operation == 'commerce_billing_rejected':
+        with store.transaction() as db:
+            changed = db.execute("UPDATE operations SET state='rejected',result=? WHERE task_id=? AND step='subscription-buy' AND state='unknown'",(encode({'appleCode':'3017','subscriptionAbsent':True}),request['id'])).rowcount
+            if changed != 1: raise ValueError('operation_requires_readback')
+        return {'ok':True}
+    if operation in ('billing_summary','billing_import','billing_bind'):
+        import workbench_billing as billing
+        if operation == 'billing_import': return billing.import_profiles(store,request.get('profiles'))
+        if operation == 'billing_bind': return billing.bind(store,request['id'])
+        return billing.summary(store)
+    if operation.startswith('family_auto_'):
+        import workbench_family_auto as auto
+        if operation == 'family_auto_summary':
+            return auto.summary(store)
+        if operation == 'family_auto_candidates':
+            return auto.candidates(store)
+        if operation == 'family_auto_record':
+            auto.record(store, request['id'], request['account'], request['eligible'], request['reason'])
+            return {'ok': True}
+        if operation == 'family_auto_finalize':
+            return auto.finalize(store, request['id'])
+        if operation == 'family_auto_start':
+            groups = request.get('groups')
+            if type(groups) is not int or not 1 <= groups <= 100:
+                raise ValueError('invalid_batch')
+            profile = store.profile()
+            if profile is None:
+                raise ValueError('profile_required')
+            with store.connection() as db:
+                old = db.execute('SELECT snapshot FROM batches WHERE request_key=?', (request['requestKey'],)).fetchone()
+            if old:
+                profile = json.loads(old[0])
+                if profile.get('_familyAuto') != groups:
+                    raise ValueError('idempotency_conflict')
+            profile['_familyAuto'] = groups
+            return {'id': store.create_batch(request['requestKey'], 'family', 1, profile)}
     if operation == 'family_wake_members':
         member = store.family_task(request['id'])
         if not member or member['role'] != 'organizer':
@@ -174,6 +210,13 @@ def dispatch(store, request):
         with store.connection() as db:
             reused = {r['task_id']: r['source_task_id'] for r in db.execute('SELECT task_id,source_task_id FROM mailbox_reuses')}
         for batch in batches:
+            batch['familyPlanner'] = bool(batch['snapshot'].get('_familyAuto'))
+            batch['parentTask'] = batch['snapshot'].get('_familyParent','')
+            if batch['familyPlanner']:
+                batch['requestedGroups'] = batch['snapshot']['_familyAuto']
+                with store.connection() as db:
+                    batch['plannedGroups'] = db.execute("SELECT count(*) FROM batches WHERE json_extract(snapshot,'$._familyParent') IN (SELECT id FROM tasks WHERE batch_id=?)",(batch['id'],)).fetchone()[0]
+                    batch['candidateChecks'] = [dict(r) for r in db.execute('SELECT c.account_id,a.email,c.eligible,c.reason,c.checked_at FROM family_candidate_checks c JOIN accounts a ON a.id=c.account_id WHERE c.task_id IN (SELECT id FROM tasks WHERE batch_id=?) ORDER BY c.checked_at,c.account_id',(batch['id'],))]
             batch['snapshot'] = public_profile(batch['snapshot'])
             for task in batch['tasks']:
                 item = next((r for r in pool if r['source_task_id'] == task['id']), None)

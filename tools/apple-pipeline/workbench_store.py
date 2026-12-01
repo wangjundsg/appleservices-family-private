@@ -3,7 +3,7 @@
 The legacy executors keep their protocol files; this ledger owns scheduling and
 resource ownership. No network or executor side effects occur in this module.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import re
@@ -124,6 +124,10 @@ class Store:
             db.executescript(SCHEMA)
             from workbench_commerce import SCHEMA as COMMERCE_SCHEMA
             db.executescript(COMMERCE_SCHEMA)
+            from workbench_family_auto import SCHEMA as FAMILY_AUTO_SCHEMA
+            db.executescript(FAMILY_AUTO_SCHEMA)
+            from workbench_billing import SCHEMA as BILLING_SCHEMA
+            db.executescript(BILLING_SCHEMA)
 
     @contextmanager
     def connection(self):
@@ -148,7 +152,7 @@ class Store:
                 db.rollback()
                 raise
 
-    def create_batch(self, request_key, kind, count, snapshot, account_ids=None):
+    def create_batch(self, request_key, kind, count, snapshot, account_ids=None, _db=None):
         if not isinstance(request_key, str) or not 8 <= len(request_key) <= 200:
             raise ValueError('request_key_required')
         if kind not in KINDS or type(count) is not int or not 1 <= count <= (100 if kind == 'create' else 10000):
@@ -156,11 +160,12 @@ class Store:
         account_ids = account_ids or []
         if account_ids and (len(account_ids) != count or len(set(account_ids)) != count):
             raise ValueError('invalid_accounts')
-        if kind in ('activate', 'verify', 'family') and not account_ids:
+        planner = kind == 'family' and type(snapshot.get('_familyAuto')) is int and 1 <= snapshot['_familyAuto'] <= 100 and count == 1 and not account_ids
+        if kind in ('activate', 'verify', 'family') and not account_ids and not planner:
             raise ValueError('accounts_required')
         digest = hashlib.sha256(encode([kind, count, snapshot, account_ids]).encode()).hexdigest()
         now, batch = time.time(), identifier('batch')
-        with self.transaction() as db:
+        with (self.transaction() if _db is None else nullcontext(_db)) as db:
             existing = db.execute('SELECT id,request_hash FROM batches WHERE request_key=?', (request_key,)).fetchone()
             if existing:
                 original = db.execute('SELECT snapshot FROM batches WHERE id=?', (existing['id'],)).fetchone()
@@ -178,22 +183,22 @@ class Store:
                 tasks.append(task)
                 db.execute('INSERT INTO tasks(id,batch_id,ordinal,account_id,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?)',
                            (task, batch, n, account_ids[n] if account_ids else None,
-                            'waiting' if kind == 'family' else 'queued', now, now))
+                            'waiting' if kind == 'family' and not planner else 'queued', now, now))
                 if kind == 'activate':
                     sources = db.execute("SELECT t.id FROM tasks t JOIN batches b ON b.id=t.batch_id WHERE t.account_id=? AND b.kind='create' AND t.state='needs_review'", (account_ids[n],)).fetchall()
                     if len(sources) == 1:
                         db.execute('UPDATE tasks SET retry_of=? WHERE id=?', (sources[0]['id'], task))
-            if kind == 'family':
+            if kind == 'family' and not planner:
                 for account, task in zip(account_ids, tasks):
                     region = db.execute('SELECT region FROM accounts WHERE id=?', (account,)).fetchone()[0]
                     # Fill only an untouched partial group in the same region.
                     # Existing tasks retain their batch, role and frozen profile.
                     partial = db.execute("SELECT f.id,count(m.account_id) AS size FROM families f "
                         "JOIN family_members m ON m.family_id=f.id JOIN tasks t ON t.id=m.task_id "
-                        "JOIN batches b ON b.id=t.batch_id WHERE f.region=? AND f.state='waiting' "
+                        "JOIN batches b ON b.id=t.batch_id WHERE f.region=? AND f.state='waiting' AND (?='' OR f.batch_id=?) "
                         "GROUP BY f.id HAVING count(*)<6 AND sum(t.state!='waiting' OR b.stopped!=0)=0 "
                         "AND NOT EXISTS(SELECT 1 FROM family_members x JOIN attempts a ON a.task_id=x.task_id WHERE x.family_id=f.id) "
-                        "ORDER BY min(t.created_at),f.id LIMIT 1", (region,)).fetchone()
+                        "ORDER BY min(t.created_at),f.id LIMIT 1", (region,batch if snapshot.get('_familyParent') else '',batch)).fetchone()
                     family, pos = (partial['id'], partial['size']) if partial else (identifier('family'), 0)
                     if not partial:
                         db.execute('INSERT INTO families VALUES(?,?,?,?)', (family, batch, region, 'waiting'))
@@ -265,6 +270,10 @@ class Store:
     def stop(self, batch):
         with self.transaction() as db:
             db.execute('UPDATE batches SET stopped=1 WHERE id=?', (batch,))
+            children=[r[0] for r in db.execute("SELECT id FROM batches WHERE json_extract(snapshot,'$._familyParent') IN (SELECT id FROM tasks WHERE batch_id=?)",(batch,))]
+            for child in children:
+                db.execute('UPDATE batches SET stopped=1 WHERE id=?',(child,))
+                db.execute("UPDATE tasks SET state='stopped',reason='batch_stopped',updated_at=? WHERE batch_id=? AND state IN ('queued','waiting')",(time.time(),child))
             db.execute("UPDATE tasks SET state='stopped',reason='batch_stopped',updated_at=? WHERE batch_id=? AND state IN ('queued','waiting')", (time.time(), batch))
 
     def retry(self, task):
@@ -293,7 +302,7 @@ class Store:
         # This is admission to the existing executor, never an override for an
         # ambiguous mutation. Resource executors read the bound order first.
         allowed = {'phone_order_pending', 'mailbox_order_pending',
-                   'subscription_balance_unconfirmed', 'gift_pool_empty', 'subscription_billing_required', 'subscription_auth_required',
+                   'family_candidates_insufficient', 'subscription_balance_unconfirmed', 'gift_pool_empty', 'subscription_billing_required', 'subscription_auth_required',
                    'subscription_disabled', 'subscription_balance_insufficient', 'family_account_not_activated',
                    'family_preflight_required', 'family_not_eligible', 'family_existing_membership',
                    'family_organizer_not_ready', 'subscription_payment_required',
@@ -303,7 +312,7 @@ class Store:
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task,)).fetchone()
             if not row or row['state'] != 'waiting' or row['reason'] not in allowed:
                 raise ValueError('task_not_continuable')
-            if db.execute("SELECT 1 FROM operations WHERE task_id=? AND state!='succeeded'", (task,)).fetchone():
+            if db.execute("SELECT 1 FROM operations WHERE task_id=? AND state!='succeeded' AND NOT(step='subscription-buy' AND state='rejected')", (task,)).fetchone():
                 raise ValueError('operation_requires_readback')
             if db.execute("SELECT 1 FROM orders WHERE task_id=? AND (state IN ('unknown','intent','needs_review') OR (state='pending' AND provider_order_id IS NULL))", (task,)).fetchone():
                 raise ValueError('order_readback_required')
@@ -457,6 +466,9 @@ class Store:
         with self.transaction() as db:
             row = db.execute('SELECT state,result FROM operations WHERE task_id=? AND step=?', (task, step)).fetchone()
             if row:
+                if step == 'subscription-buy' and row['state']=='rejected':
+                    db.execute("UPDATE operations SET state='unknown',result='{}' WHERE task_id=? AND step=?",(task,step))
+                    return {'existing':False}
                 if row['state'] != 'succeeded':
                     raise ValueError('operation_requires_readback')
                 return {'existing': True, 'result': json.loads(row['result'])}

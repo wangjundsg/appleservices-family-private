@@ -45,6 +45,7 @@ func run() (runError error) {
 	balanceCheck := flag.Bool("account-balance-only", false, "read the bound US account balance and billing readiness; no payment")
 	balanceFunded := flag.Bool("balance-funded-only", false, "require sufficient verified US account credit before the confirmed plan purchase")
 	redeemOnly := flag.Bool("redeem-only", false, "stop after the separately confirmed gift redemption; do not buy a plan")
+	billingFile := flag.String("billing-profile-file", "", "private bound US billing contact; used only after Apple's explicit address rejection")
 	flag.Parse()
 	if (*balanceCheck || *balanceFunded || *redeemOnly) && (!*nativeStore || !*claudeSkill || *confirm || *cancelAutoRenew || (*redeemOnly && !*confirmGift)) {
 		return fmt.Errorf("workbench credit operation requires the native US purchase skill")
@@ -75,6 +76,14 @@ func run() (runError error) {
 		return fmt.Errorf("attempt journal already exists; inspect the result and quota before any retry")
 	}
 	username, password := os.Getenv("APPLESERVICES_APPLEID"), os.Getenv("APPLESERVICES_PASSWORD")
+	var billing *icloud.USBillingProfile
+	if *billingFile != "" {
+		data, err := os.ReadFile(*billingFile)
+		billing = &icloud.USBillingProfile{}
+		if err != nil || len(data) > 16384 || json.Unmarshal(data, billing) != nil || !billing.Valid() || !strings.EqualFold(billing.AppleID, username) || !*balanceFunded || !*confirmUS || !*claudeSkill {
+			return errors.New("billing_profile_invalid")
+		}
+	}
 	storeCode := os.Getenv("APPLESERVICES_STORE_CODE")
 	os.Unsetenv("APPLESERVICES_APPLEID")
 	os.Unsetenv("APPLESERVICES_PASSWORD")
@@ -369,7 +378,12 @@ func run() (runError error) {
 				return err
 			}
 		}
-		result, purchaseErr = commerce.SubmitSkillPurchase(ctx, plans, target, expectedStoreTerms)
+		result, purchaseErr = commerce.SubmitSkillPurchaseWithBilling(ctx, plans, target, expectedStoreTerms, billing, func(stage string) error {
+			if err := enc.Encode(map[string]any{"stage": stage}); err != nil {
+				return err
+			}
+			return journal.Sync()
+		})
 	} else if *nativeStore {
 		result, purchaseErr = commerce.SubmitConfirmedStoragePurchase(ctx, plans, username, password, accepted.Session.DSID, accepted.ADSID, token, storageToken, headers, target)
 	} else {
@@ -391,6 +405,10 @@ func run() (runError error) {
 		}
 	}
 	if purchaseErr != nil {
+		var billingRequired *icloud.BillingRequiredError
+		if errors.As(purchaseErr, &billingRequired) {
+			status["apple-code"] = "3017"
+		}
 		status["purchase-error"] = purchaseErr.Error()
 		if e, ok := purchaseErr.(*icloud.StorageError); ok && e.AppleCode != "" {
 			status["apple-code"] = e.AppleCode
