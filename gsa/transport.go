@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"sync/atomic"
 	"time"
+
+	"github.com/Laky-64/appleservices/internal/activationenv"
 )
 
 // The GSA service can reject the second request on a reused connection with 429.
@@ -19,6 +21,7 @@ import (
 // connections used by gsa.apple.com after each response.
 type authenticationTransport struct {
 	resolveFallback func(context.Context) ([]netip.Addr, error)
+	pinIPv4         func(netip.Addr)
 	shared          *http.Transport
 	gsa             *http.Transport
 }
@@ -38,7 +41,15 @@ func newAuthenticationTransport() *authenticationTransport {
 	// to HTTP/1 so Connection: close also closes the TLS/proxy tunnel each time.
 	unpooled.Protocols = new(http.Protocols)
 	unpooled.Protocols.SetHTTP1(true)
-	return &authenticationTransport{shared: shared, gsa: unpooled, resolveFallback: func(ctx context.Context) ([]netip.Addr, error) { return resolveGSAFallback(ctx, shared) }}
+	transport := &authenticationTransport{shared: shared, gsa: unpooled, resolveFallback: func(ctx context.Context) ([]netip.Addr, error) { return resolveGSAFallback(ctx, shared) }}
+	if activationenv.Network() == "tcp4" {
+		// The observed GSA path stalls Go's hybrid post-quantum ClientHello. Keep TLS
+		// 1.3 and full verification, using its supported classical ECDHE groups.
+		unpooled.TLSClientConfig.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256}
+		transport.pinIPv4 = configureGSARealIPv4(unpooled, func(ctx context.Context) ([]netip.Addr, error) { return resolveGSAFallback(ctx, shared) })
+		transport.resolveFallback = func(ctx context.Context) ([]netip.Addr, error) { return resolveGSAPublicDNS(ctx, shared) }
+	}
+	return transport
 }
 
 func (t *authenticationTransport) RoundTrip(request *http.Request) (*http.Response, error) {
@@ -96,6 +107,9 @@ func (t *authenticationTransport) RoundTrip(request *http.Request) (*http.Respon
 			}
 		}
 		response, err = fallback.RoundTrip(retry)
+		if err == nil && t.pinIPv4 != nil {
+			t.pinIPv4(address)
+		}
 		if err == nil || connected.Load() || request.Context().Err() != nil || !gsaConnectionFailure(err) {
 			return response, err
 		}

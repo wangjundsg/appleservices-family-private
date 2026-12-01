@@ -37,23 +37,33 @@ func resolveGSAFallbackWithResolver(ctx context.Context, transport http.RoundTri
 			return addresses, nil
 		}
 	}
+	return resolveGSAPublicDNS(ctx, transport)
+}
+
+// After a real address fails before HTTP, query another resolver rather than
+// returning that same system answer again.
+func resolveGSAPublicDNS(ctx context.Context, transport http.RoundTripper) ([]netip.Addr, error) {
 	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://dns.google/resolve?name=gsa.apple.com&type=A", nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/dns-json")
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
+	for _, endpoint := range []string{"https://cloudflare-dns.com/dns-query?name=gsa.apple.com&type=A", "https://dns.alidns.com/resolve?name=gsa.apple.com&type=A", "https://dns.google/resolve?name=gsa.apple.com&type=A"} {
+		child, stop := context.WithTimeout(ctx, 2*time.Second)
+		req, _ := http.NewRequestWithContext(child, http.MethodGet, endpoint, nil)
+		req.Header.Set("Accept", "application/dns-json")
+		resp, err := client.Do(req)
+		var addresses []netip.Addr
+		if err == nil {
+			if resp.StatusCode == http.StatusOK {
+				addresses, _ = parseGSAFallbackDNS(io.LimitReader(resp.Body, 64<<10))
+			}
+			resp.Body.Close()
+		}
+		stop()
+		if len(addresses) > 0 {
+			return addresses, nil
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New("GSA recovery DNS unavailable")
-	}
-	return parseGSAFallbackDNS(io.LimitReader(resp.Body, 64<<10))
+	return nil, errors.New("GSA recovery DNS unavailable")
 }
 
 func parseGSAFallbackDNS(body io.Reader) ([]netip.Addr, error) {
