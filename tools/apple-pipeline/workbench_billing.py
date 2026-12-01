@@ -1,4 +1,4 @@
-"""Owner-supplied billing contacts; never generate or scrape third-party identities."""
+"""Private billing contacts with exclusive, durable account bindings."""
 import hashlib
 import re
 import time
@@ -18,7 +18,7 @@ def normalize(value):
     return ' '.join(unicodedata.normalize('NFKC', value).strip().split())
 
 
-def import_profiles(store, text):
+def import_profiles(store, text, *, provenance=None):
     if not isinstance(text,str) or len(text)>200000:
         raise ValueError('billing_profiles_invalid')
     profiles=[]
@@ -32,6 +32,7 @@ def import_profiles(store, text):
         if not (1<=len(street)<=150 and 1<=len(city)<=80 and state in STATES and re.fullmatch(r'\d{5}(?:-\d{4})?',postal) and re.fullmatch(r'[2-9]\d{2}[2-9]\d{6}',phone)):
             raise ValueError('billing_profiles_invalid')
         profile={'country':'US','street1':street,'city':city,'state':state,'postalCode':postal,'phoneArea':phone[:3],'phoneNumber':phone[3:]}
+        if provenance is not None: profile['provenance']=provenance
         key=hashlib.sha256(encode([street.casefold(),city.casefold(),state,postal]).encode()).hexdigest()
         profiles.append((identifier('billing'),key,phone,encode(profile),time.time()))
     if not profiles or len(profiles)>1000: raise ValueError('billing_profiles_invalid')
