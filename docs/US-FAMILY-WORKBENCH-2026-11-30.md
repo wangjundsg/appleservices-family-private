@@ -78,3 +78,11 @@ UI 沿用当前深色底、蓝色操作、紧凑表格和系统字体；以母�
 - 用同一新会话向旧版 `/WebObjects/MZFinance.woa/wa/redeemCodeSrv` 提交不含卡码的认证检查，返回 `MZFreeProductCode.NoSuch`，不再是 `RedeemCodeSrvLoginRequired`。该检查没有提交任何卡码，不是充值行为或充值成功证据。
 - 同一新会话向现代 `/commerce/codeDetails` 进行绑定卡的只读 PreRedeem，仍为 HTTP 401 / authentication。这一对照支持继续定位接口与认证上下文的匹配，不能统一解释成账号未登录或条款未接受。
 - Apple 公开前端的现代网络层使用 `AMSNetworkAction`，兑换调用带 `usePrimaryKeychain`；本适配器仅重建 HTTP 请求尚不足以证明等价。没有据此猜测认证字段、放宽余额/成功判定或改用旧接口提交卡码。
+
+### 2026-12-02 官方手机登录后的对照
+
+- 用户报告第二个对照账号已在手机 App Store 登录，没有出现检查账户、条款接受或补充资料要求。该反馈只归属于对照账号，不能套用到原母号；未要求用户兑换礼品卡。
+- 确认没有遗留诊断进程后，使用原有 helper、原账号设备资料和直连真实 IPv4 建立一次新商店会话。Go 路由尝试后，既有 Python 备用传输取得 HTTP 200 / 商店令牌，账号绑定通过；此前该账号的应用级 5005 本次未出现。由于时间和服务端状态也发生变化，不能断言手机登录是唯一原因。
+- 同一个新会话：条款 `isCurrent=true`；旧版兑换接口的无卡码请求返回 `MZFreeProductCode.NoSuch`；GraphQL 账号匹配但 `balance=null`、`balanceWithFreeContentCredit` 为空；现代 `codeDetails` 无卡码请求仍为 HTTP 401 / authentication。
+- 这将当前未完成项聚焦到现代兑换接口与该原生商店会话的兼容性，以及原生余额读取；不能继续要求用户接受没有出现的条款或补齐没有被 Apple 要求的地址。
+- 本次未传入任何卡码，未充值、未购买、未改变家庭或卡绑定。只读诊断与账号会话保存在私有忽略目录；真实付费端到端验收仍未完成。
