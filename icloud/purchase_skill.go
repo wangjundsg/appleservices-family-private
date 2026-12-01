@@ -738,7 +738,11 @@ func (s *StoreCommerceSession) ReadSkillSubscription(ctx context.Context) (*Skil
 		info.PaidPrice, _ = plan["paidPrice"].(string)
 		info.PlanName, _ = plan["displayName"].(string)
 		// Use only an explicitly returned timestamp; never infer expiry from today.
-		if ms, ok := findSkillValue(detail, "expirationDateInMillis").(float64); ok && ms > 0 {
+		ms, ok := findSkillValue(detail, "expirationDateInMillis").(float64)
+		if !ok {
+			ms, ok = plan["expirationDate"].(float64)
+		}
+		if ok && ms > 0 {
 			info.ExpiresAt = time.UnixMilli(int64(ms)).UTC().Format(time.RFC3339)
 		}
 		var renewKnown bool

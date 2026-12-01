@@ -104,7 +104,7 @@ func TestSkillPurchasePreservesFullConfirmationAndVerifiesSubscription(t *testin
 			if req.URL.Query().Get("subscriptionId") != "test-subscription" {
 				t.Fatal("wrong subscription selected")
 			}
-			response = []byte(`{"specialSubInfo":{"storageAmount":"50\u00a0GB","storageUsage":"0 KB"},"isAutoRenewEnabled":true,"latestPlan":{"displayName":"iCloud+ with 50 GB of storage","paidPrice":"\u00a56.00"}}`)
+			response = []byte(`{"specialSubInfo":{"storageAmount":"50\u00a0GB","storageUsage":"0 KB"},"isAutoRenewEnabled":true,"latestPlan":{"displayName":"iCloud+ with 50 GB of storage","paidPrice":"\u00a56.00","expirationDate":1798822068000}}`)
 		}
 		return &http.Response{StatusCode: 200, Request: req, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(string(response)))}, nil
 	})}
@@ -116,7 +116,7 @@ func TestSkillPurchasePreservesFullConfirmationAndVerifiesSubscription(t *testin
 		t.Fatalf("native purchase failed: %v", err)
 	}
 	sub, err := s.ReadSkillSubscription(context.Background())
-	if err != nil || !sub.Verified50GB || !sub.AutoRenew {
+	if err != nil || !sub.Verified50GB || !sub.AutoRenew || sub.ExpiresAt != "2027-01-01T16:47:48Z" {
 		t.Fatalf("actual paid storage not verified: %v", err)
 	}
 }

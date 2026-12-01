@@ -167,6 +167,8 @@ var registerMessages = map[string]string{
 	"family_binding_invalid":                 "账号与所选母号的家庭关系不符合要求，请核实。",
 	"family_readback_required":               "家庭操作或共享储存未得到完整确认，请核实原操作。",
 	"family_organizer_not_ready":             "母号尚未完成建组和储存共享。",
+	"family_auth_transport_failed":           "成员登录连接中断，尚未提交加入请求。",
+	"family_waiting_for_member_recovery":     "等待成员登录连接恢复，尚未发起加入。",
 	"family_full":                            "家庭可用名额不足，已停止添加成员。",
 	"family_role_mismatch":                   "任务用途不允许执行此家庭或订阅操作。",
 }

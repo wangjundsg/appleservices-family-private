@@ -1788,7 +1788,7 @@ func ephemeralFamilyPET(ctx context.Context, native *nativeadi.Client, pushToken
 	result, err := client.Login(target.AppleID, password)
 	password = ""
 	if err != nil {
-		return "", errors.New("ephemeral FamilyKit authentication failed")
+		return "", familyAuthenticationError(err)
 	}
 	if result == nil || result.SessionPayload == nil {
 		return "", errors.New("ephemeral FamilyKit authentication returned no session")
@@ -1855,6 +1855,17 @@ func ephemeralFamilyPET(ctx context.Context, native *nativeadi.Client, pushToken
 		return "", errors.New("ephemeral FamilyKit authentication returned no PET")
 	}
 	return pet, nil
+}
+
+func familyAuthenticationError(err error) error {
+	var rejection *gsa.AuthenticationError
+	if errors.As(err, &rejection) {
+		return fmt.Errorf("ephemeral FamilyKit authentication failed (HTTP=%d code=%d)", rejection.HTTPStatus, rejection.Code)
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return errors.New("ephemeral FamilyKit authentication transport failed (EOF)")
+	}
+	return errors.New("ephemeral FamilyKit authentication failed")
 }
 
 func findStringValue(value any, key string) string {
