@@ -284,7 +284,7 @@ class Store:
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task,)).fetchone()
             if not row or row['state'] != 'failed' or not row['retryable']:
                 raise ValueError('task_not_retryable')
-            unresolved = db.execute("SELECT 1 FROM orders WHERE task_id=? AND state IN ('intent','pending','unknown')", (task,)).fetchone()
+            unresolved = db.execute("SELECT 1 FROM orders WHERE task_id=? AND state IN ('intent','pending','unknown','needs_review')", (task,)).fetchone()
             if unresolved:
                 raise ValueError('order_readback_required')
             db.execute("UPDATE tasks SET state='queued',retryable=0,retry_of=COALESCE(retry_of,id),updated_at=? WHERE id=?", (time.time(), task))

@@ -687,6 +687,13 @@ func (s *Server) serveRegistration(w http.ResponseWriter, r *http.Request) {
 			if !readJSON(w, r, &body) {
 				return
 			}
+			// Local Chrome creation belongs to the durable serial workbench queue.
+			// Keep the Forge implementation and existing handoff/status routes intact.
+			if body.BrowserMode == "local" {
+				w.WriteHeader(http.StatusConflict)
+				json.NewEncoder(w).Encode(map[string]string{"reason": "workbench_creation_required", "message": "本机 Chrome 请通过 /api/workbench/batches 发起，使用已保存配置和串行队列"})
+				return
+			}
 			body.Email = strings.TrimSpace(body.Email)
 			id, err := s.startRegistration(body)
 			if err != nil {

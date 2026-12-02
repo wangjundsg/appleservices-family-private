@@ -199,6 +199,15 @@ def dispatch(store, request):
             raise ValueError('phone_countries_required')
         if request['kind'] == 'create' and not profile.get('resources', {}).get('captchaKey'):
             raise ValueError('captcha_profile_required')
+        if request['kind'] == 'create':
+            # Freeze resolved credentials too: a file path or environment lookup
+            # could otherwise switch provider accounts while a batch is queued.
+            resources = profile['resources']
+            for provider, key in (('otpgmail', 'otpGmailKey'), ('hero', 'heroKey')):
+                if provider == 'hero' and not any(c['provider'] == 'hero' for c in profile['phoneCountries']):
+                    continue
+                if not resources.get(key):
+                    resources[key] = provider_call(resources, action='credentials', provider=provider)['key']
         if 'proxyNodeId' in request:
             if request['kind'] != 'proxy_check':
                 raise ValueError('proxy_override_only_check')

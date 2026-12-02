@@ -92,6 +92,16 @@ class StoreTests(unittest.TestCase):
             self.store.bind_order('second', 'provider-order', 'ready', 10, {})
         self.assertTrue(self.store.integrity())
 
+    def test_review_order_prevents_retry_even_with_retryable_task(self):
+        self.batch(count=1)
+        task=self.store.claim()
+        self.store.order_intent(task['id'],'hero','phone','review-order','USD')
+        self.store.record_order('review-order','needs_review',{'fixture':True},provider_order_id='fixture-order')
+        self.store.finish(task['id'],task['attempt_id'],'failed',retryable=True)
+        with self.assertRaisesRegex(ValueError,'order_readback_required'):
+            self.store.retry(task['id'])
+        self.assertIsNone(self.store.claim())
+
     def test_unknown_family_operation_is_not_replayed(self):
         self.batch(count=1)
         task = self.store.claim()['id']
