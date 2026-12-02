@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/gsa"
 	"github.com/Laky-64/appleservices/internal/sap"
 	"golang.org/x/net/proxy"
 	"howett.net/plist"
@@ -524,7 +525,7 @@ func decodeStoreLogin(body []byte, status int, header http.Header) (*storeSessio
 		failure.Stage = "purchase-store-2fa"
 		return nil, failure
 	}
-	if result.CustomerMessage == "Your account is disabled." {
+	if (&gsa.AuthenticationError{ServerMessage: result.CustomerMessage}).AccountDisabled() {
 		failure.Stage = "purchase-store-account-disabled"
 		return nil, failure
 	}

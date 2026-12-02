@@ -7,8 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"time"
-
-	"github.com/Laky-64/appleservices/internal/control"
 )
 
 func (s *Server) workbenchPassword(ctx context.Context, id string) string {
@@ -170,6 +168,10 @@ func (s *Server) executeWorkbenchFamily(ctx context.Context, task workbenchTask)
 	if member.Role == "member" {
 		input.Family.Organizer = member.Organizer
 	}
+	if err := s.reconcileWorkbenchFamily(ctx, task, account, input); err != nil {
+		s.finishWorkbench(ctx, task, "needs_review", "family-reconcile", err.Error(), false)
+		return
+	}
 	if member.Role == "member" && !s.readyFamilyOrganizer(member.Organizer) {
 		s.finishWorkbench(ctx, task, "waiting", "family", "family_organizer_not_ready", false)
 		return
@@ -230,12 +232,14 @@ func (s *Server) executeWorkbenchFamily(ctx context.Context, task workbenchTask)
 			}
 		}
 	}
-	var live control.Result
-	_ = s.callFor(ctx, account.Dir, "/action", control.Action{Action: "family-info"}, &live)
+	live := s.workbenchFamilyRead(ctx, account)
 	cacheSafeActionResult(account, &live)
-	var quota control.Result
-	_ = s.callFor(ctx, account.Dir, "/action", control.Action{Action: "storage-info"}, &quota)
+	quota := s.workbenchStorageRead(ctx, account)
 	cacheSafeActionResult(account, &quota)
+	if !live.OK || !sharedFamilyReady(live.Family) || !quota.OK || quota.Storage == nil || quota.Storage.TotalBytes < registrationPlanBytes {
+		s.finishWorkbench(ctx, task, "needs_review", "family-verify", "family_readback_required", false)
+		return
+	}
 	s.finishWorkbench(ctx, task, "succeeded", "family-verify", "family_confirmed", false)
 	// A ready organizer unblocks only the members already bound to this group.
 	if member.Role == "organizer" {

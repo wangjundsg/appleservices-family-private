@@ -16,6 +16,7 @@ import (
 
 	"github.com/Laky-64/appleservices"
 	"github.com/Laky-64/appleservices/icloud"
+	"github.com/Laky-64/appleservices/internal/accountguard"
 	"github.com/Laky-64/appleservices/nativeadi"
 	"howett.net/plist"
 )
@@ -28,6 +29,7 @@ func run() (runError error) {
 	confirmUS := flag.Bool("confirm-us-50gb", false, "owner has explicitly authorized US 50GB at USD 0.99 per month, plus applicable tax")
 	cancelAutoRenew := flag.Bool("cancel-auto-renew", false, "disable renewal for the existing iCloud+ subscription; service remains active until expiry")
 	storeCheck := flag.Bool("store-check-only", false, "check this Mac's native Store authentication without any purchase")
+	storageCheck := flag.Bool("storage-check-only", false, "read quota and offers; never authenticate Store or submit a purchase")
 	nativeStore := flag.Bool("native-store", false, "use this account Mac's authenticated native Store and exact returned confirmation")
 	localStoreCode := flag.Bool("local-store-code", false, "generate a code on this account's existing trusted Mac; never request SMS")
 	storeRetries := flag.Int("store-auth-retries", 0, "at most 3 routing-error retries during Store authentication; never retry a purchase")
@@ -47,6 +49,15 @@ func run() (runError error) {
 	redeemOnly := flag.Bool("redeem-only", false, "stop after the separately confirmed gift redemption; do not buy a plan")
 	billingFile := flag.String("billing-profile-file", "", "private bound US billing contact; used only after Apple's explicit address rejection")
 	flag.Parse()
+	if *storageCheck && (*confirm || *confirmUS || *cancelAutoRenew || *confirmGift || *giftFile != "" || *balanceFunded || *redeemOnly || *billingFile != "") {
+		return errors.New("storage_check_is_read_only")
+	}
+	if *dir != "" {
+		if err := accountguard.Check(*dir); err != nil {
+			return err
+		}
+		defer func() { _ = accountguard.Observe(*dir, runError) }()
+	}
 	if (*balanceCheck || *balanceFunded || *redeemOnly) && (!*nativeStore || !*claudeSkill || *confirm || *cancelAutoRenew || (*redeemOnly && !*confirmGift)) {
 		return fmt.Errorf("workbench credit operation requires the native US purchase skill")
 	}
@@ -69,7 +80,7 @@ func run() (runError error) {
 	if *storeRetries < 0 || *storeRetries > 3 {
 		return fmt.Errorf("Store authentication retries must be between 0 and 3")
 	}
-	if ((!*confirm && !*confirmUS && !*cancelAutoRenew && !*giftCheck && !*balanceCheck) || (*confirm && *confirmUS)) || *dir == "" || *acceptedFile == "" || *journalFile == "" {
+	if ((!*confirm && !*confirmUS && !*cancelAutoRenew && !*giftCheck && !*balanceCheck && !*storageCheck) || (*confirm && *confirmUS)) || *dir == "" || *acceptedFile == "" || (*journalFile == "" && !*storageCheck) {
 		return fmt.Errorf("explicit purchase confirmation, account, accepted checkpoint and new private journal required")
 	}
 	if _, err := os.Stat(*journalFile); !os.IsNotExist(err) {
@@ -97,7 +108,7 @@ func run() (runError error) {
 	if *localStoreCode && (!*nativeStore && !*storeCheck || storeCode != "") {
 		return fmt.Errorf("local-store-code requires native Store mode and cannot combine with a supplied code")
 	}
-	if username == "" || (password == "" && *storeSessionIn == "") {
+	if username == "" || (password == "" && *storeSessionIn == "" && !*storageCheck) {
 		return fmt.Errorf("credentials required through environment")
 	}
 	var saved appleservices.Session
@@ -157,6 +168,15 @@ func run() (runError error) {
 		return err
 	}
 	fmt.Printf("pre-purchase quota; total-bytes=%d; paid-bytes=%d\n", quota.TotalBytes, quota.PaidBytes)
+	if *storageCheck {
+		plans, planErr := icloud.FetchStorefrontPlanInfoWithStorageToken(ctx, username, accepted.Session.DSID, accepted.ADSID, token, saved.Tokens["com.apple.gs.icloud.storage.buy"], headers)
+		// Quota remains a valid observation even when the offer lookup fails.
+		if err := json.NewEncoder(os.Stdout).Encode(map[string]any{"ok": true, "storage": quota, "storage_plan": plans}); err != nil {
+			return err
+		}
+		_ = planErr
+		return nil
+	}
 	// Do not submit any upgrade while a paid plan is already present.
 	if quota.PaidBytes != 0 && !*cancelAutoRenew && !*giftCheck && !*balanceCheck {
 		return fmt.Errorf("existing paid capacity detected; purchase not submitted")
@@ -298,6 +318,12 @@ func run() (runError error) {
 				return err
 			}
 			if *balanceCheck {
+				if subscription, err := commerce.ReadSkillSubscription(ctx); err == nil {
+					if err := enc.Encode(map[string]any{"stage": "subscription-readback", "subscription": subscription, "paid_bytes": quota.PaidBytes}); err != nil {
+						return err
+					}
+					return journal.Sync()
+				}
 				return nil
 			}
 			if !check.BalanceKnown || check.BalanceMinor < target.PriceMinor {

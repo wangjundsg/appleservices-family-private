@@ -13,6 +13,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Laky-64/appleservices/internal/accountguard"
 	"io"
 	"math"
 	"net/http"
@@ -401,7 +402,7 @@ func safeFamilyActionIdentifiers(data []byte) []string {
 	return result
 }
 
-func run() error {
+func run() (runError error) {
 	dir := flag.String("dir", "", "bound account directory")
 	gsaCheckpoint := flag.String("gsa", "", "optional fresh private GSA checkpoint for family app tokens")
 	dump := flag.String("dump", "", "new private raw family response")
@@ -426,6 +427,12 @@ func run() error {
 	acceptInvite := flag.String("accept-invite", "", "private invite checkpoint bound to this account")
 	safeJSON := flag.Bool("safe-json", false, "print one redacted machine-readable family status line")
 	flag.Parse()
+	if *dir != "" {
+		if err := accountguard.Check(*dir); err != nil {
+			return err
+		}
+		defer func() { _ = accountguard.Observe(*dir, runError) }()
+	}
 	if *inspectICloudSharingUI {
 		*inspectSubscriptions = true
 	}

@@ -33,6 +33,8 @@ type StorageError struct {
 	Hint       string
 }
 
+func (e *StorageError) AccountDisabled() bool { return e.Stage == "purchase-store-account-disabled" }
+
 var accountSettingsURL = "https://setup.icloud.com/setup/get_account_settings"
 
 func HasStorageInfoEndpoint(sd map[string]any) bool {

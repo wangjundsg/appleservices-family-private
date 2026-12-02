@@ -61,7 +61,8 @@ func run() (runErr error) {
 	adiLibrary := flag.String("adi-dll", "./.cache/openbubbles-store/rust_lib_bluebubbles.dll", "verified OpenBubbles 1.18.800.0 native module path")
 	python := flag.String("python", "python", "64-bit Python executable for the native ADI bridge")
 	background := flag.Bool("background", false, "keep running with closed stdin; never approve requests or log generated codes")
-	refreshEvery := flag.Duration("refresh-every", 10*time.Minute, "check the existing session and device status at this interval; never authenticate with a password")
+	refreshEvery := flag.Duration("refresh-every", 0, "optional existing-session check interval; zero disables periodic checks")
+	loginNotifications := flag.Bool("login-notifications", false, "keep APS login notification listening after initial activation")
 	controlAPI := flag.Bool("control-api", false, "enable authenticated local dashboard control")
 	guiAuth := flag.Bool("gui-auth", false, "complete initial SMS verification through the dashboard")
 	resumeSession := flag.Bool("resume-session", false, "restore the account-bound GSA and accepted iCloud sessions without a password")
@@ -109,7 +110,7 @@ func run() (runErr error) {
 	if *listenFor < 0 {
 		return errors.New("listen-for must not be negative")
 	}
-	if *refreshEvery < time.Minute {
+	if *refreshEvery != 0 && *refreshEvery < time.Minute {
 		return errors.New("refresh-every must be at least one minute")
 	}
 	if strings.TrimSpace(*name) == "" || strings.TrimSpace(*dir) == "" {
@@ -194,6 +195,7 @@ func run() (runErr error) {
 		return err
 	}
 	defer func() {
+		_ = accountguard.Observe(*dir, runErr)
 		status.Running, status.PushConnected = false, false
 		status.Authenticated = false
 		if errors.Is(runErr, gsa.ErrAccountRepairRequired) {
@@ -555,6 +557,13 @@ func run() (runErr error) {
 	refresh := time.NewTimer(time.Hour)
 	refresh.Stop()
 	defer refresh.Stop()
+	scheduleCheck := func() {
+		if *refreshEvery > 0 {
+			resetCheckTimer(ctx, refresh, &status)
+		} else {
+			refresh.Stop()
+		}
+	}
 	// Password authentication is never a maintenance or retry operation.
 	beginRenewal := func() (maintainedLogin, error) {
 		if err := accountguard.Check(*dir); err != nil {
@@ -572,7 +581,7 @@ func run() (runErr error) {
 				refresh.Stop()
 				return control.Result{Stage: "schedule_save_failed", Message: "无法保存检查状态"}
 			}
-			resetCheckTimer(ctx, refresh, &status)
+			scheduleCheck()
 			return control.Result{Stage: "check_deferred", Message: "保留已有检查暂停状态或重试时间"}
 		}
 		if checkCtx.Err() != nil {
@@ -616,7 +625,7 @@ func run() (runErr error) {
 			refresh.Stop()
 			return control.Result{Stage: "schedule_save_failed", Message: "无法保存检查结果，自动检查已暂停"}
 		}
-		resetCheckTimer(ctx, refresh, &status)
+		scheduleCheck()
 		if checkErr != nil {
 			if !status.AutomaticRefreshPaused {
 				return control.Result{Stage: "check_retry_scheduled", Message: "原会话检查遇到临时故障，已安排有限重试"}
@@ -636,7 +645,11 @@ func run() (runErr error) {
 	if panel != nil {
 		panel.SetReady(!*listenOnly)
 	}
-	fmt.Printf("Existing-session checks run every %s after success; only temporary device-query failures receive bounded retries.\n", *refreshEvery)
+	if *refreshEvery > 0 {
+		fmt.Printf("Existing-session checks run every %s after success; only temporary device-query failures receive bounded retries.\n", *refreshEvery)
+	} else {
+		fmt.Println("Periodic device checks disabled; local codes remain available on demand.")
+	}
 	if *background {
 		fmt.Println("Background mode: closed stdin does not stop reception; requests are never approved automatically.")
 	}
@@ -1426,6 +1439,15 @@ func run() (runErr error) {
 		}
 		return control.Result{OK: true, Code: code, HideAt: time.Now().Add(time.Minute).UTC(), Message: "操作已完成"}
 	}
+	pushErrors, pushEvents := errorsCh, events
+	if !*loginNotifications {
+		push.Close()
+		pushErrors, pushEvents = nil, nil
+		status.PushConnected, status.PushIssue = false, "notifications_disabled"
+		if err := status.save(*dir); err != nil {
+			return err
+		}
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -1433,7 +1455,7 @@ func run() (runErr error) {
 				return nil
 			}
 			return ctx.Err()
-		case err := <-errorsCh:
+		case err := <-pushErrors:
 			if ctx.Err() != nil {
 				return nil
 			}
@@ -1516,7 +1538,7 @@ func run() (runErr error) {
 			} else {
 				fmt.Fprintf(os.Stderr, "Saved-session check failed: stage=%s category=%s http=%d paused=%t.\n", status.RenewalStage, status.RenewalError, status.RenewalHTTPStatus, status.AutomaticRefreshPaused)
 			}
-		case event := <-events:
+		case event := <-pushEvents:
 			if event.Unsupported {
 				status.UnsupportedNoticeCount++
 				status.LastUnsupportedNoticeAt = time.Now().UTC()

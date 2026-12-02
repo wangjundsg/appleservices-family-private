@@ -189,7 +189,7 @@ class StoreTests(unittest.TestCase):
         restored = next(b for b in self.store.batches() if b['id'] == first)
         self.assertEqual([t['id'] for t in old], [t['id'] for t in restored['tasks']])
         self.assertEqual(2, restored['counts']['queued'])
-        self.assertEqual({'version': 1}, restored['snapshot'])
+        self.assertEqual({'version': 1, '_systemRecovery': True}, restored['snapshot'])
 
 
 if __name__ == '__main__':

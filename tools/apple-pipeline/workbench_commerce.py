@@ -98,14 +98,16 @@ def authorize_handoff(store, key, accounts):
                 raise ValueError('idempotency_conflict')
             return {'ok': True}
         for account in accounts:
+            health = db.execute("SELECT json_extract(metadata,'$.accountState') FROM accounts WHERE id=?", (account,)).fetchone()
+            if health and health[0] == 'disabled':
+                raise ValueError('account_protected')
             if not db.execute("SELECT 1 FROM accounts WHERE id=? AND COALESCE(json_extract(metadata,'$.archived'),0)=0", (account,)).fetchone():
                 raise ValueError('account_not_found')
         now = time.time()
         db.execute('INSERT INTO mail_handoff_requests VALUES(?,?,?)', (key, frozen, now))
         for ordinal, account in enumerate(accounts):
             db.execute("INSERT INTO mail_handoffs(account_id,request_key,state,authorized_at) VALUES(?,?,'pending',?) "
-                       "ON CONFLICT(account_id) DO UPDATE SET request_key=excluded.request_key,state='pending',reason='',authorized_at=excluded.authorized_at "
-                       "WHERE mail_handoffs.state!='imported'", (account, key, now))
+                       "ON CONFLICT(account_id) DO UPDATE SET request_key=excluded.request_key,state='pending',reason='',authorized_at=excluded.authorized_at", (account, key, now))
             current = db.execute('SELECT * FROM mail_handoffs WHERE account_id=?', (account,)).fetchone()
             db.execute('INSERT INTO mail_handoff_items VALUES(?,?,?,?,?,?)',
                        (key,account,ordinal,current['state'],current['reason'],current['remote_id']))

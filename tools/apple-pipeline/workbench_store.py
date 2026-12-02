@@ -153,6 +153,8 @@ class Store:
                 raise
 
     def create_batch(self, request_key, kind, count, snapshot, account_ids=None, _db=None):
+        if kind == 'family':
+            snapshot = {**snapshot, '_systemRecovery': True}
         if not isinstance(request_key, str) or not 8 <= len(request_key) <= 200:
             raise ValueError('request_key_required')
         if kind not in KINDS or type(count) is not int or not 1 <= count <= (100 if kind == 'create' else 10000):
@@ -175,6 +177,10 @@ class Store:
                 if existing['request_hash'] != replay:
                     raise ValueError('idempotency_conflict')
                 return existing['id']
+            for account in account_ids:
+                row = db.execute("SELECT json_extract(metadata,'$.accountState') FROM accounts WHERE id=?", (account,)).fetchone()
+                if row and row[0] == 'disabled':
+                    raise ValueError('account_protected')
             db.execute('INSERT INTO batches(id,request_key,request_hash,kind,snapshot,created_at) VALUES(?,?,?,?,?,?)',
                        (batch, request_key, digest, kind, encode(snapshot), now))
             tasks = []
@@ -216,6 +222,10 @@ class Store:
                 batch = dict(row)
                 batch['snapshot'] = json.loads(batch['snapshot'])
                 batch['tasks'] = [dict(t) for t in db.execute('SELECT t.*,a.email FROM tasks t LEFT JOIN accounts a ON a.id=t.account_id WHERE t.batch_id=? ORDER BY t.ordinal', (row['id'],))]
+                if batch['kind'] == 'family' and batch['snapshot'].get('_systemRecovery'):
+                    from workbench_recovery import RECOVERABLE
+                    for task in batch['tasks']:
+                        task['recovering'] = task['state'] in ('needs_review','waiting') and task['reason'] in RECOVERABLE
                 batch['counts'] = {state: sum(t['state'] == state for t in batch['tasks']) for state in STATES}
                 result.append(batch)
             return result
@@ -435,9 +445,14 @@ class Store:
             result = []
             for row in db.execute('SELECT * FROM families ORDER BY rowid DESC'):
                 family = dict(row)
+                commerce = db.execute('SELECT state,paid_bytes,auto_renew,expires_at,checked_at,reason FROM family_commerce WHERE family_id=?', (row['id'],)).fetchone()
+                family['commerce'] = dict(commerce) if commerce else None
                 family['members'] = [dict(member) for member in db.execute(
-                    'SELECT m.*,a.email,t.state,t.stage,t.reason FROM family_members m JOIN accounts a ON a.id=m.account_id JOIN tasks t ON t.id=m.task_id WHERE m.family_id=? ORDER BY m.position', (row['id'],))]
-                states = [member['state'] for member in family['members']]
+                    'SELECT m.*,a.email,t.state,t.stage,t.reason,b.snapshot FROM family_members m JOIN accounts a ON a.id=m.account_id JOIN tasks t ON t.id=m.task_id JOIN batches b ON b.id=t.batch_id WHERE m.family_id=? ORDER BY m.position', (row['id'],))]
+                from workbench_recovery import RECOVERABLE
+                for member in family['members']:
+                    member['recovering'] = bool(json.loads(member.pop('snapshot')).get('_systemRecovery') and member['state'] in ('needs_review','waiting') and member['reason'] in RECOVERABLE)
+                states = ['running' if member['recovering'] else member['state'] for member in family['members']]
                 family['state'] = 'waiting'
                 if len(states) == 6:
                     if all(s == 'succeeded' for s in states):

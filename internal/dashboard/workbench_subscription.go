@@ -11,12 +11,23 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/privatefs"
 )
 
 // Journals and card files live under the existing account asset boundary.
 func (s *Server) runWorkbenchCommerce(ctx context.Context, task workbenchTask, account *Account, step string, args ...string) ([]map[string]any, error) {
+	rows, err := s.runWorkbenchCommerceOnce(ctx, task, account, step, args...)
+	// Only read-only balance/status calls may refresh a rejected Store session.
+	if err != nil && ctx.Err() == nil && len(args) == 1 && args[0] == "-account-balance-only" {
+		path := filepath.Join(account.Dir, "workbench-commerce", task.ID, "store-session.private.json")
+		if os.Rename(path, path+".failed-"+fmt.Sprint(time.Now().UnixNano())) == nil {
+			return s.runWorkbenchCommerceOnce(ctx, task, account, step, args...)
+		}
+	}
+	return rows, err
+}
+
+func (s *Server) runWorkbenchCommerceOnce(ctx context.Context, task workbenchTask, account *Account, step string, args ...string) ([]map[string]any, error) {
 	folder := filepath.Join(account.Dir, "workbench-commerce", task.ID)
 	if err := privatefs.EnsureDir(folder); err != nil {
 		return nil, err
@@ -150,8 +161,8 @@ func (s *Server) preflightWorkbenchFamily(ctx context.Context, task workbenchTas
 			if a == nil || !acceptedCheckpointReady(a.Dir, a.AppleID) {
 				return errors.New("family_account_not_activated")
 			}
-			var live control.Result
-			if s.callFor(ctx, a.Dir, "/action", control.Action{Action: "family-info"}, &live) != nil || !live.OK || live.Family == nil {
+			live := s.workbenchFamilyRead(ctx, a)
+			if !live.OK || live.Family == nil {
 				return errors.New("family_preflight_required")
 			}
 			f := live.Family

@@ -15,6 +15,7 @@ def candidates(store):
     with store.connection() as db:
         return [dict(r) for r in db.execute("SELECT a.id FROM accounts a WHERE region='US' "
             "AND password!='' AND COALESCE(json_extract(metadata,'$.archived'),0)=0 "
+            "AND COALESCE(json_extract(metadata,'$.accountState'),'normal')='normal' "
             "AND NOT EXISTS(SELECT 1 FROM family_members m WHERE m.account_id=a.id) "
             "AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.account_id=a.id AND t.state IN ('queued','running','needs_review')) "
             "ORDER BY created_at,id")]
@@ -52,6 +53,7 @@ def finalize(store, task):
         key = 'auto-family-' + task + '-' + str(formed)
         ids = [r[0] for r in db.execute("SELECT c.account_id FROM family_candidate_checks c JOIN accounts a ON a.id=c.account_id "
             "WHERE c.task_id=? AND c.eligible=1 AND c.checked_at>? AND a.region='US' "
+            "AND COALESCE(json_extract(a.metadata,'$.accountState'),'normal')='normal' "
             "AND NOT EXISTS(SELECT 1 FROM family_members m WHERE m.account_id=c.account_id) "
             "AND NOT EXISTS(SELECT 1 FROM tasks t WHERE t.account_id=c.account_id AND t.state IN ('queued','running','needs_review')) "
             "ORDER BY a.created_at,a.id LIMIT ?", (task,time.time()-300,6))]

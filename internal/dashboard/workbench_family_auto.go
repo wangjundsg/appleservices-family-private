@@ -3,7 +3,6 @@ package dashboard
 import (
 	"context"
 	"github.com/Laky-64/appleservices/internal/control"
-	"time"
 )
 
 func familyCandidateReason(activated, online bool, live control.Result) string {
@@ -46,22 +45,15 @@ func (s *Server) executeWorkbenchFamilyAuto(ctx context.Context, task workbenchT
 			continue
 		}
 		s.commerceProgress(ctx, task, "family-check")
-		status := s.accountStatus(account)
 		activated := acceptedCheckpointReady(account.Dir, account.AppleID)
-		online := status.Running && status.Authenticated
 		var live control.Result
-		if activated && online {
-			child, cancel := context.WithTimeout(ctx, 45*time.Second)
-			_ = s.callFor(child, account.Dir, "/action", control.Action{Action: "family-info"}, &live)
-			cancel()
+		if activated && !s.accountStatus(account).Protected {
+			live = s.workbenchFamilyRead(ctx, account)
 			cacheSafeActionResult(account, &live)
 		}
-		reason := familyCandidateReason(activated, online, live)
+		reason := familyCandidateReason(activated, true, live)
 		if reason == "eligible" {
-			child, cancel := context.WithTimeout(ctx, 45*time.Second)
-			var plan control.Result
-			_ = s.callFor(child, account.Dir, "/action", control.Action{Action: "storage-plan"}, &plan)
-			cancel()
+			plan := s.workbenchStorageRead(ctx, account)
 			if !plan.OK || registrationPlanAction(plan.StoragePlan) != "storage-skill-purchase-us" {
 				reason = "account_region_requires_verification"
 			}

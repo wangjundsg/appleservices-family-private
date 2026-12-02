@@ -17,6 +17,41 @@ const Message = "账号已锁定或处于人工保护中；已停止自动认证
 
 var ErrBlocked = errors.New("account_protected")
 
+// Observe accepts only typed, explicit service evidence. It stores no response
+// text and never turns ordinary authentication or transport failure into a ban.
+func Observe(dir string, failure error) error {
+	var explicit interface{ AccountDisabled() bool }
+	if !errors.As(failure, &explicit) || !explicit.AccountDisabled() {
+		return nil
+	}
+	if err := privatefs.EnsureDir(dir); err != nil {
+		return err
+	}
+	if Check(dir) != nil {
+		return nil
+	}
+	data, _ := json.Marshal(Record{Version: 1, Blocked: true, Reason: "apple_account_disabled", Source: "explicit_service_response", BlockedAt: time.Now().UTC()})
+	f, err := os.CreateTemp(dir, ".account-guard-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if err = f.Chmod(0600); err == nil {
+		_, err = f.Write(data)
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), filepath.Join(dir, FileName))
+}
+
 type Record struct {
 	Version    int       `json:"version"`
 	Blocked    bool      `json:"blocked"`

@@ -10,11 +10,14 @@ def query(store, options):
     where = ["COALESCE(json_extract(a.metadata,'$.archived'),0)=0"]
     args = []
     filters = {
+        'accountState': {k: "COALESCE(json_extract(a.metadata,'$.accountState'),'normal')='"+k+"'" for k in ('normal','disabled')},
         'region': {'US': "a.region='US'", 'CN': "a.region='CN'", 'other': "a.region NOT IN ('','US','CN')", 'unknown': "a.region=''"},
         'activation': {k: "COALESCE(json_extract(a.metadata,'$.activationResult'),'needs_review')='"+k+"'" for k in ('activated','inactive','failed','needs_review')},
         'family': {k: "COALESCE(json_extract(a.metadata,'$.familyRole'),'none')='"+k+"'" for k in ('none','organizer','member')},
         'handoff': {'none': 'h.account_id IS NULL', 'imported': "h.state='imported'", 'failed': "h.state='failed'", 'needs_review': "h.state IN ('pending','needs_review')"},
     }
+    filters['activation']['inactive'] = "COALESCE(json_extract(a.metadata,'$.activationResult'),'inactive') IN ('inactive','needs_review')"
+    filters['handoff']['none'] = "(h.account_id IS NULL OR h.state IN ('pending','needs_review'))"
     for key, choices in filters.items():
         value = options.get(key, '')
         if value:
@@ -24,7 +27,7 @@ def query(store, options):
     search = str(options.get('q', '')).strip().lower()
     if len(search) > 100000:
         raise ValueError('invalid_account_search')
-    tokens = [s for s in re.split(r'[\s,;，；]+', search) if s]
+    tokens = [s for s in re.split(r'[\s,;\uFF0C\uFF1B]+', search) if s]
     if len(tokens) > 1:
         if len(tokens) > 1000 or any('@' not in s for s in tokens):
             raise ValueError('invalid_account_search')

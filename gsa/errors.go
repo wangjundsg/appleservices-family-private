@@ -1,6 +1,20 @@
 package gsa
 
-import "fmt"
+import (
+	"fmt"
+	"strings"
+)
+
+// HTTP 401 and numeric codes alone do not prove an account is disabled.
+func (e *AuthenticationError) AccountDisabled() bool {
+	m := strings.ToLower(strings.TrimSpace(e.ServerMessage))
+	for _, text := range []string{"this apple account has been locked", "this apple id has been locked", "your account has been disabled", "your account is disabled", "this apple account is not active", "this apple id is not active", "此 apple 账户已被锁定", "此 apple id 已被锁定", "你的账户已被停用"} {
+		if strings.Contains(m, text) {
+			return true
+		}
+	}
+	return false
+}
 
 // AuthenticationError distinguishes transport rejection from a GSA error.
 // Codes are reported without claiming a protocol failure is a wrong password.

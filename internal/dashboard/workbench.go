@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Laky-64/appleservices/internal/accountguard"
 	"github.com/Laky-64/appleservices/internal/control"
 	"github.com/Laky-64/appleservices/internal/privatefs"
 )
@@ -94,6 +95,10 @@ func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
 			activation = "inactive"
 		}
 		metadata["activationResult"] = activation
+		metadata["accountState"] = "normal"
+		if status.Protected {
+			metadata["accountState"] = "disabled"
+		}
 		family, _, _ := readFamilyCache(account)
 		role := "none"
 		if family != nil && family.Organizer {
@@ -101,7 +106,9 @@ func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
 		} else if family != nil && family.Member {
 			role = "member"
 		}
-		metadata["familyRole"] = role
+		if family != nil {
+			metadata["familyRole"] = role
+		}
 		password, region := "", ""
 		var device struct{ SerialNumber string }
 		if readRegisterJSON(filepath.Join(account.Dir, "device.json"), &device) == nil && device.SerialNumber != "" {
@@ -196,6 +203,29 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 	}
 	var request map[string]any
 	switch {
+	case path == "release-protection" && r.Method == "POST":
+		var body struct {
+			Account   string `json:"account"`
+			Confirmed bool   `json:"confirmed"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		account := s.lookup(body.Account)
+		if body.Account == "" || account == nil {
+			workbenchError(w, errors.New("account_not_found"))
+			return
+		}
+		if !body.Confirmed {
+			workbenchError(w, errors.New("recovery_confirmation_required"))
+			return
+		}
+		if err := accountguard.Release(account.Dir, true); err != nil {
+			workbenchError(w, errors.New("protection_release_failed"))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+		return
 	case path == "billing" && r.Method == "GET":
 		request = map[string]any{"operation": "billing_summary"}
 	case path == "billing" && r.Method == "POST":
@@ -344,7 +374,7 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 		_ = s.migrateWorkbenchRegistry(ctx)
 		if r.URL.Query().Has("page") {
 			query := map[string]any{}
-			for _, key := range []string{"page", "size", "q", "region", "activation", "family", "handoff", "from", "to"} {
+			for _, key := range []string{"page", "size", "q", "region", "activation", "family", "handoff", "accountState", "from", "to"} {
 				if value := r.URL.Query().Get(key); value != "" {
 					query[key] = value
 				}
@@ -462,6 +492,7 @@ func (s *Server) maintainWorkbench(ctx context.Context) {
 		}
 		if time.Since(handoffChecked) >= 15*time.Second {
 			handoffChecked = time.Now()
+			_ = s.workbenchCall(ctx, map[string]any{"operation": "automatic_recovery"}, nil)
 			_ = s.workbenchCall(ctx, map[string]any{"operation": "handoff_reconcile"}, nil)
 		}
 		if time.Since(backupChecked) >= time.Minute {
@@ -500,6 +531,10 @@ func (s *Server) maintainWorkbenchBackup(parent context.Context) {
 }
 
 func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
+	if account := s.lookup(task.Account); task.Account != "" && account != nil && s.accountStatus(account).Protected {
+		s.finishWorkbench(ctx, task, "failed", task.Kind, "account_protected", false)
+		return
+	}
 	if task.Kind == "proxy_check" {
 		s.executeWorkbenchProxyCheck(ctx, task)
 		return
@@ -522,22 +557,20 @@ func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
 			s.finishWorkbench(ctx, task, "failed", "verify", "account_not_found", false)
 			return
 		}
-		var live control.Result
-		if err := s.callFor(ctx, account.Dir, "/action", control.Action{Action: "storage-info"}, &live); err != nil {
-			s.finishWorkbench(ctx, task, "needs_review", "verify", "worker_unavailable", false)
-			return
-		}
-		status := s.accountStatus(account)
+		live := s.workbenchStorageRead(ctx, account)
 		cacheSafeActionResult(account, &live)
 		if live.OK {
-			var family control.Result
-			_ = s.callFor(ctx, account.Dir, "/action", control.Action{Action: "family-info"}, &family)
+			family := s.workbenchFamilyRead(ctx, account)
 			cacheSafeActionResult(account, &family)
 		}
-		if live.OK && live.Storage != nil && status.Running && status.Authenticated && acceptedCheckpointReady(account.Dir, account.AppleID) {
+		if live.OK && live.Storage != nil && acceptedCheckpointReady(account.Dir, account.AppleID) {
 			s.finishWorkbench(ctx, task, "succeeded", "verify", "online_confirmed", false)
 		} else {
-			s.finishWorkbench(ctx, task, "needs_review", "verify", "online_not_confirmed", false)
+			reason := "account_check_failed"
+			if s.accountStatus(account).Protected {
+				reason = "account_protected"
+			}
+			s.finishWorkbench(ctx, task, "failed", "verify", reason, false)
 		}
 		return
 	}

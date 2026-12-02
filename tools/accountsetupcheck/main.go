@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"github.com/Laky-64/appleservices/internal/accountguard"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -55,7 +56,7 @@ func readStorageOffers(ctx context.Context, username, dsid, adsid, token, storag
 	return nil
 }
 
-func run() error {
+func run() (runError error) {
 	dir := flag.String("dir", "", "account state directory")
 	nativeProfile := flag.String("native-profile", "", "explicit isolated native profile for the same bound device; default is account native-adi")
 	nativeOnly := flag.Bool("native-only", false, "validate only this bound profile's native ADI; no account login, SMS, terms or delegate")
@@ -79,6 +80,12 @@ func run() error {
 	termsAccepted := flag.Bool("terms-accepted", false, "add the reference cookie after this account's verified terms success")
 	icloudCheckpoint := flag.String("icloud-checkpoint", "", "private accepted iCloud session output; separate from live dashboard session")
 	flag.Parse()
+	if *dir != "" {
+		if err := accountguard.Check(*dir); err != nil {
+			return err
+		}
+		defer func() { _ = accountguard.Observe(*dir, runError) }()
+	}
 	if *dir == "" || (*dump == "" && !*nativeOnly && *icloudResume == "") {
 		return fmt.Errorf("dir and private dump are required")
 	}

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -324,6 +323,9 @@ func (s *Server) registrationFamilyAction(ctx context.Context, account *Account,
 		}
 	}
 	f.worker = func(action string) control.Result {
+		if action == "storage-info" || action == "storage-plan" {
+			return s.workbenchStorageRead(ctx, account)
+		}
 		var result control.Result
 		if err := s.callFor(ctx, account.Dir, "/action", control.Action{Action: action}, &result); err != nil {
 			return control.Result{Message: err.Error()}
@@ -335,13 +337,16 @@ func (s *Server) registrationFamilyAction(ctx context.Context, account *Account,
 			return nil, accountguard.ErrBlocked
 		}
 		if len(extra) > 0 && extra[0] != "-verify-pool-member-dir" && extra[0] != "-join-shared-storage" {
-			var refresh control.Result
-			if s.callFor(ctx, target.Dir, "/action", control.Action{Action: "family-refresh-auth"}, &refresh) != nil || !refresh.OK {
-				if refresh.Stage == "reconnect-required" {
-					return nil, errFamilyCredentials
-				}
-				return nil, errors.New("family authentication refresh required")
+			if err := s.refreshWorkbenchFamilyAuth(ctx, target); err != nil {
+				return nil, err
 			}
+		}
+		if len(extra) == 0 {
+			result := s.workbenchFamilyRead(ctx, target)
+			if !result.OK {
+				return nil, errors.New(result.Stage)
+			}
+			return result.Family, nil
 		}
 		if len(extra) > 0 && extra[0] == "-add-pool-member-dir" && input.Password == "" {
 			var result control.Result
@@ -358,7 +363,8 @@ func (s *Server) registrationFamilyAction(ctx context.Context, account *Account,
 		args := append([]string{"-dir", target.Dir, "-safe-json"}, extra...)
 		command := exec.CommandContext(childCtx, filepath.Join(filepath.Dir(s.config.Worker), "familyinspect.exe"), args...)
 		configureProcess(command)
-		command.Env = os.Environ()
+		command.Dir = s.config.RepoRoot
+		command.Env = filteredActivationEnv(target.AppleID)
 		if len(extra) > 0 && extra[0] == "-add-pool-member-dir" {
 			command.Env = append(command.Env, "APPLESERVICES_TARGET_PASSWORD="+input.Password)
 		}

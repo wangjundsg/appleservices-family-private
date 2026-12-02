@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"github.com/Laky-64/appleservices/internal/accountguard"
 	"io"
 	"os"
 	"strings"
@@ -29,7 +30,7 @@ func main() {
 	}
 }
 
-func run(args []string, input io.Reader, output, errOutput io.Writer) error {
+func run(args []string, input io.Reader, output, errOutput io.Writer) (runError error) {
 	flags := flag.NewFlagSet("login", flag.ContinueOnError)
 	flags.SetOutput(errOutput)
 	appleID := flags.String("appleid", "", "Apple ID (or APPLESERVICES_APPLEID)")
@@ -48,6 +49,10 @@ func run(args []string, input io.Reader, output, errOutput io.Writer) error {
 	if strings.TrimSpace(*dir) == "" {
 		return fmt.Errorf("dir is required")
 	}
+	if err := accountguard.Check(*dir); err != nil {
+		return err
+	}
+	defer func() { _ = accountguard.Observe(*dir, runError) }()
 	store := fileStore{dir: *dir}
 	if *logout {
 		if err := appleservices.Logout(store); err != nil {

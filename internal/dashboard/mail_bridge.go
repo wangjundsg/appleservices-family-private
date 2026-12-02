@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"github.com/Laky-64/appleservices/internal/accountguard"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -13,10 +15,11 @@ import (
 )
 
 type mailBridgeAccount struct {
-	ID      string `json:"id"`
-	AppleID string `json:"apple_id"`
-	Ready   bool   `json:"ready"`
-	Reason  string `json:"reason,omitempty"`
+	FamilyRole string `json:"family_role,omitempty"`
+	ID         string `json:"id"`
+	AppleID    string `json:"apple_id"`
+	Ready      bool   `json:"ready"`
+	Reason     string `json:"reason,omitempty"`
 }
 
 func (s *Server) mailBridgeReady(account *Account) bool {
@@ -72,6 +75,9 @@ func (s *Server) mailBridgeExportEligibility(account *Account, manual bool) (boo
 	if s.registrationInProgress(account) || !acceptedCheckpointReady(account.Dir, account.AppleID) {
 		return false, "checkpoint_unavailable"
 	}
+	if manual {
+		return s.manualBridgeEligibility(account)
+	}
 	status := s.accountStatus(account)
 	if !status.Running {
 		return false, "worker_stopped"
@@ -122,7 +128,14 @@ func (s *Server) serveMailBridgeAccounts(w http.ResponseWriter, r *http.Request)
 		if allowed[account.ID] {
 			ready, reason = s.mailBridgeExportEligibility(account, true)
 		}
-		items = append(items, mailBridgeAccount{ID: account.ID, AppleID: account.AppleID, Ready: ready, Reason: reason})
+		role := ""
+		if family, _, _ := readFamilyCache(account); family != nil && family.Member {
+			role = "member"
+			if family.Organizer {
+				role = "organizer"
+			}
+		}
+		items = append(items, mailBridgeAccount{ID: account.ID, AppleID: account.AppleID, Ready: ready, Reason: reason, FamilyRole: role})
 	}
 	_ = json.NewEncoder(w).Encode(map[string]any{"accounts": items})
 }
@@ -136,10 +149,47 @@ func (s *Server) serveMailBridgeCredentials(w http.ResponseWriter, r *http.Reque
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
 	var credentials control.BridgeCredentials
-	if err := s.callFor(ctx, account.Dir, "/bridge-credentials", struct{}{}, &credentials); err != nil ||
-		credentials.Password == "" || !strings.EqualFold(strings.TrimSpace(credentials.AppleID), strings.TrimSpace(account.AppleID)) || !s.mailBridgeReady(account) {
+	credentials.AppleID, credentials.Password = account.AppleID, s.workbenchPassword(ctx, account.ID)
+	if credentials.Password == "" {
+		_ = s.callFor(ctx, account.Dir, "/bridge-credentials", struct{}{}, &credentials)
+	}
+	if credentials.Password == "" || !strings.EqualFold(strings.TrimSpace(credentials.AppleID), strings.TrimSpace(account.AppleID)) || !s.mailBridgeReady(account) {
 		http.Error(w, `{"message":"bridge credentials unavailable"}`, http.StatusConflict)
 		return
 	}
 	_ = json.NewEncoder(w).Encode(credentials)
+}
+
+func (s *Server) manualBridgeEligibility(account *Account) (bool, string) {
+	// Historical membership survives cache age; 8788 owns login and renewal.
+	family, _, _ := readFamilyCache(account)
+	if !sharedFamilyReady(family) {
+		return false, "family_unconfirmed"
+	}
+	if _, err := os.Stat(filepath.Join(s.workbenchRoot(), "workbench.sqlite3")); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var entitlement struct {
+			Expired bool `json:"expired"`
+		}
+		if s.workbenchCall(ctx, map[string]any{"operation": "bridge_entitlement", "id": account.ID}, &entitlement) != nil {
+			return false, "workbench_storage_unavailable"
+		}
+		if entitlement.Expired {
+			return false, "subscription_expired"
+		}
+	}
+	if !s.accountStatus(account).Running {
+		if _, err := s.storedCodeConfig(account); err != nil {
+			return false, "code_provider_unavailable"
+		}
+	} else {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		var live control.View
+		if s.callFor(ctx, account.Dir, "/view", nil, &live) != nil || !live.CodeReady || !slices.Contains(live.Capabilities, control.LocalCodeCapability) {
+			return false, "code_provider_unavailable"
+		}
+	}
+	return true, ""
 }

@@ -69,6 +69,8 @@ class CommerceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'invalid_account_filter'):query(self.store,{'family':'running'})
 
     def test_handoff_freezes_ids_and_requires_exact_remote_binding(self):
+        with self.store.transaction() as db:
+            db.execute("UPDATE accounts SET metadata=json_set(metadata,'$.familyRole','organizer') WHERE id='a0'")
         authorize_handoff(self.store,'manual-request',['a0','a2'])
         authorize_handoff(self.store,'manual-request',['a2','a0'])
         with self.assertRaisesRegex(ValueError,'idempotency_conflict'):authorize_handoff(self.store,'manual-request',['a4'])
@@ -82,6 +84,11 @@ class CommerceTests(unittest.TestCase):
             db.execute('INSERT INTO runtime_states VALUES(?,?)',('device-source:remote2',json.dumps({'account_id':'remote2','workspace_id':'a2','apple_id':'person2@example.test'})))
         db.close()
         self.store.save_profile({'handoff':{'databasePath':str(remote)}})
+        reconcile(self.store)
+        self.assertEqual('pending',next(r for r in handoffs(self.store) if r['account_id']=='a0')['state'])
+        with sqlite3.connect(remote) as db:
+            db.execute("UPDATE runtime_states SET data_json=json_set(data_json,'$.family_role','organizer') WHERE id='device-source:remote0'")
+        db.close()
         before=remote.read_bytes();reconcile(self.store)
         states={r['account_id']:r['state'] for r in handoffs(self.store)}
         self.assertEqual({'a0':'imported','a2':'pending'},states)

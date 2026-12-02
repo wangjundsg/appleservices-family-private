@@ -56,6 +56,25 @@ def public_profile(profile):
 
 def dispatch(store, request):
     operation = request['operation']
+
+    if operation == 'pending_operations':
+        with store.connection() as db:
+            return [dict(r) for r in db.execute("SELECT step FROM operations WHERE task_id=? AND state='unknown' ORDER BY rowid", (request['id'],))]
+    if operation == 'bridge_entitlement':
+        from datetime import datetime, timezone
+        with store.connection() as db:
+            row = db.execute('SELECT c.expires_at FROM family_commerce c JOIN family_members m ON m.family_id=c.family_id WHERE m.account_id=?', (request['id'],)).fetchone()
+        try:
+            expiry = datetime.fromisoformat(row[0].replace('Z','+00:00')) if row and row[0] else None
+            if expiry and expiry.tzinfo is None:
+                expiry = expiry.replace(tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            expiry = None
+        return {'expired': bool(expiry and expiry <= datetime.now(timezone.utc))}
+
+    if operation == 'automatic_recovery':
+        from workbench_recovery import recover
+        return recover(store)
     if operation == 'billing_ensure':
         from workbench_billing_web import ensure
         return ensure(store, request['id'])
