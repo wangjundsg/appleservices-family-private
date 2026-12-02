@@ -240,6 +240,10 @@ func (s *Server) ensureWorkbenchUSSubscription(ctx context.Context, task workben
 				return errors.New("subscription_balance_insufficient")
 			}
 		}
+		// Website generation must finish before a purchase intent is recorded.
+		if err := s.workbenchCall(ctx, map[string]any{"operation": "billing_ensure", "id": task.ID}, nil); err != nil {
+			return err
+		}
 		prior, err := s.commerceIntent(ctx, task, "subscription-buy")
 		if err != nil {
 			return errors.New("subscription_readback_required")

@@ -10,6 +10,9 @@ CREATE TABLE IF NOT EXISTS billing_profiles (
  id TEXT PRIMARY KEY, address_key TEXT NOT NULL UNIQUE, phone TEXT NOT NULL UNIQUE,
  profile TEXT NOT NULL, account_id TEXT UNIQUE REFERENCES accounts(id),
  created_at REAL NOT NULL, bound_at REAL);
+CREATE TABLE IF NOT EXISTS billing_generated (
+ account_id TEXT PRIMARY KEY REFERENCES accounts(id), profile TEXT NOT NULL,
+ created_at REAL NOT NULL);
 '''
 STATES = set('AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY'.split())
 
@@ -53,6 +56,8 @@ def bind(store, task):
     with store.transaction() as db:
         member=db.execute("SELECT m.account_id FROM family_members m JOIN families f ON f.id=m.family_id WHERE m.task_id=? AND m.role='organizer' AND f.region='US'",(task,)).fetchone()
         if not member: raise ValueError('billing_binding_invalid')
+        generated=db.execute('SELECT profile FROM billing_generated WHERE account_id=?',(member[0],)).fetchone()
+        if generated: return {'accountId':member[0],**json.loads(generated[0])}
         row=db.execute('SELECT * FROM billing_profiles WHERE account_id=?',(member[0],)).fetchone()
         if row is None:
             row=db.execute('SELECT * FROM billing_profiles WHERE account_id IS NULL ORDER BY created_at,id LIMIT 1').fetchone()

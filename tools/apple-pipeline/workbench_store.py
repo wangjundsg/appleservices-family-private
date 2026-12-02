@@ -302,6 +302,7 @@ class Store:
         # This is admission to the existing executor, never an override for an
         # ambiguous mutation. Resource executors read the bound order first.
         allowed = {'phone_order_pending', 'mailbox_order_pending',
+                   'billing_source_unavailable', 'billing_source_invalid', 'billing_source_busy', 'billing_source_limited',
                    'family_candidates_insufficient', 'subscription_balance_unconfirmed', 'gift_pool_empty', 'subscription_billing_required', 'subscription_auth_required',
                    'subscription_disabled', 'subscription_balance_insufficient', 'family_account_not_activated',
                    'family_preflight_required', 'family_not_eligible', 'family_existing_membership',

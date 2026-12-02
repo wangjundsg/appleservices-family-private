@@ -56,6 +56,9 @@ def public_profile(profile):
 
 def dispatch(store, request):
     operation = request['operation']
+    if operation == 'billing_ensure':
+        from workbench_billing_web import ensure
+        return ensure(store, request['id'])
     if operation == 'commerce_billing_rejected':
         with store.transaction() as db:
             changed = db.execute("UPDATE operations SET state='rejected',result=? WHERE task_id=? AND step='subscription-buy' AND state='unknown'",(encode({'appleCode':'3017','subscriptionAbsent':True}),request['id'])).rowcount
