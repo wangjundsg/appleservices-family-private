@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from workbench_store import Store
-from workbench_commerce import import_cards, cards, bind_card, gift_result, authorize_handoff, handoffs, handoff_batches
+from workbench_commerce import import_cards, cards, bind_card, gift_result, authorize_handoff, handoffs, handoff_batches, handoff_result
 from workbench_account_query import query
 from workbench_handoff import reconcile
 from workbench_assets import inventory
@@ -77,7 +77,7 @@ class CommerceTests(unittest.TestCase):
         self.assertEqual(2,len(handoffs(self.store)))
         remote=self.root/'remote.sqlite'
         with sqlite3.connect(remote) as db:
-            db.executescript('CREATE TABLE runtime_states(id TEXT,data_json TEXT);CREATE TABLE apple_accounts(id TEXT,data_json TEXT);')
+            db.executescript('CREATE TABLE runtime_states(id TEXT,data_json TEXT);CREATE TABLE apple_accounts(id TEXT,data_json TEXT);CREATE TABLE icloud_sessions(id TEXT,data_json TEXT);')
             db.execute('INSERT INTO apple_accounts VALUES(?,?)',('remote0',json.dumps({'apple_id':'person0@example.test'})))
             db.execute('INSERT INTO runtime_states VALUES(?,?)',('device-source:remote0',json.dumps({'account_id':'remote0','workspace_id':'a0','apple_id':'person0@example.test'})))
             db.execute('INSERT INTO apple_accounts VALUES(?,?)',('remote2',json.dumps({'apple_id':'wrong@example.test'})))
@@ -88,6 +88,14 @@ class CommerceTests(unittest.TestCase):
         self.assertEqual('pending',next(r for r in handoffs(self.store) if r['account_id']=='a0')['state'])
         with sqlite3.connect(remote) as db:
             db.execute("UPDATE runtime_states SET data_json=json_set(data_json,'$.family_role','organizer') WHERE id='device-source:remote0'")
+        db.close()
+        handoff_result(self.store,'a0','imported','handoff_binding_confirmed','remote0')
+        reconcile(self.store)
+        self.assertEqual('pending',next(r for r in handoffs(self.store) if r['account_id']=='a0')['state'], 'binding alone is not configured')
+        self.assertEqual(0,handoff_batches(self.store)[0]['counts']['succeeded'])
+        states_ready=[{'kind':kind,'last_check_ok':True,'cookies':['fixture'],'scnt':'fixture'} for kind in ('icloud_web','apple_account')]
+        with sqlite3.connect(remote) as db:
+            db.execute('INSERT INTO icloud_sessions VALUES(?,?)',('session0',json.dumps({'account_id':'remote0','apple_id':'person0@example.test','login_states':states_ready})))
         db.close()
         before=remote.read_bytes();reconcile(self.store)
         states={r['account_id']:r['state'] for r in handoffs(self.store)}

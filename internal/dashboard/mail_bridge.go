@@ -42,14 +42,15 @@ func (s *Server) mailBridgeStatus(account *Account) (bool, string) {
 func (s *Server) mailBridgeAuthorizations(ctx context.Context) map[string]bool {
 	allowed := map[string]bool{}
 	var rows []struct {
-		Account string `json:"account_id"`
-		State   string `json:"state"`
+		Account      string  `json:"account_id"`
+		State        string  `json:"state"`
+		AuthorizedAt float64 `json:"authorized_at"`
 	}
 	if s.workbenchCall(ctx, map[string]any{"operation": "handoffs"}, &rows) != nil {
 		return allowed
 	}
 	for _, row := range rows {
-		if row.State == "pending" || row.State == "needs_review" {
+		if row.AuthorizedAt > 0 && (row.State == "pending" || row.State == "needs_review") {
 			allowed[row.Account] = true
 		}
 	}

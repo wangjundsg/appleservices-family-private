@@ -123,7 +123,7 @@ def handoff_result(store, account, state, reason='', remote=''):
     if state not in ('pending', 'imported', 'failed', 'needs_review') or (state == 'imported' and not remote):
         raise ValueError('handoff_result_invalid')
     with store.transaction() as db:
-        db.execute("UPDATE mail_handoff_items SET state=?,reason=?,remote_id=? WHERE account_id=? AND state IN ('pending','needs_review')", (state,reason,remote,account))
+        db.execute("UPDATE mail_handoff_items SET state=?,reason=?,remote_id=? WHERE account_id=? AND request_key=(SELECT request_key FROM mail_handoffs WHERE account_id=?)", (state,reason,remote,account,account))
         db.execute('UPDATE mail_handoffs SET state=?,reason=?,remote_id=?,checked_at=? WHERE account_id=?',
                    (state, reason, remote, time.time(), account))
 
