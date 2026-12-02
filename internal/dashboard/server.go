@@ -1405,6 +1405,10 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if action.Action == "code" {
+				if selected != nil && !s.accountStatus(selected).Running {
+					json.NewEncoder(w).Encode(s.stoppedAccountCode(r.Context(), selected, storedDeviceCode))
+					return
+				}
 				var live control.View
 				if s.callFor(r.Context(), dir, "/view", nil, &live) != nil || !slices.Contains(live.Capabilities, control.LocalCodeCapability) || !live.CodeReady {
 					json.NewEncoder(w).Encode(control.Result{Stage: "code_provider_unavailable", Message: "本机验证码模块未就绪或后台版本不支持独立生成"})
