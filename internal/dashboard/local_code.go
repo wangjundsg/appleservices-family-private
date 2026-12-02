@@ -3,8 +3,10 @@ package dashboard
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -14,6 +16,26 @@ import (
 	"github.com/Laky-64/appleservices/nativeadi"
 	"howett.net/plist"
 )
+
+// Every UI caller uses this entry. Device-query authentication is deliberately
+// absent: only provider readiness, original identity and protection matter.
+func (s *Server) accountCode(ctx context.Context, account *Account, dir string) control.Result {
+	if accountguard.Check(dir) != nil {
+		return protectedResult()
+	}
+	if account != nil && !s.accountStatus(account).Running {
+		return s.stoppedAccountCode(ctx, account, storedDeviceCode)
+	}
+	var live control.View
+	if s.callFor(ctx, dir, "/view", nil, &live) != nil || !slices.Contains(live.Capabilities, control.LocalCodeCapability) || !live.CodeReady {
+		return control.Result{Stage: "code_provider_unavailable", Message: "取码组件尚未就绪或版本不支持独立生成；与设备管理会话是否在线无关"}
+	}
+	var result control.Result
+	if s.callFor(ctx, dir, "/action", control.Action{Action: "code"}, &result) != nil {
+		return control.Result{Stage: "code_generation_failed", Message: "取码组件暂时不可用，请稍后再试"}
+	}
+	return result
+}
 
 // Reuse the existing provisioned identity; never start a login or APS listener.
 func storedDeviceCode(ctx context.Context, cfg nativeadi.Config) (string, error) {
@@ -44,39 +66,16 @@ func (s *Server) stoppedAccountCode(parent context.Context, account *Account, ge
 	if s.accountStatus(account).Running || s.registrationInProgress(account) {
 		return control.Result{Stage: "code_busy", Message: "账号后台正在处理请求，请稍后再试"}
 	}
-	missing := control.Result{Stage: "code_identity_unavailable", Message: "原设备取码资料不完整，无法生成验证码；未重新登录"}
-	if !acceptedCheckpointReady(account.Dir, account.AppleID) {
-		return missing
-	}
-	var device appleservices.Device
-	data, err := os.ReadFile(filepath.Join(account.Dir, "device.json"))
-	if err != nil || json.Unmarshal(data, &device) != nil || len(device.Identifier) != 16 || device.SerialNumber == "" {
-		return missing
-	}
-	profile := filepath.Join(account.Dir, "native-adi")
-	var hardware struct {
-		Push struct {
-			Token []byte `plist:"token"`
-		} `plist:"push"`
-	}
-	data, err = os.ReadFile(filepath.Join(profile, "hw_info.plist"))
+	cfg, err := s.storedCodeConfig(account)
 	if err != nil {
-		return missing
-	}
-	if _, err = plist.Unmarshal(data, &hardware); err != nil || len(hardware.Push.Token) != 32 {
-		return missing
-	}
-	// The native helper may provision an empty profile. This path must only
-	// reuse an existing one, never silently create replacement device assets.
-	if info, err := os.Stat(filepath.Join(profile, "anisette_test", "state.plist")); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
-		return missing
+		return control.Result{Stage: "code_identity_unavailable", Message: "原设备取码资料不完整，无法生成验证码；未重新登录"}
 	}
 	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	if ctx.Err() != nil {
 		return control.Result{Stage: "canceled", Message: "验证码生成已取消"}
 	}
-	code, err := generate(ctx, nativeadi.Config{LibraryPath: s.config.Library, ProfileDir: profile, Python: s.config.Python, Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token})
+	code, err := generate(ctx, cfg)
 	if accountguard.Check(account.Dir) != nil {
 		return protectedResult()
 	}
@@ -87,4 +86,38 @@ func (s *Server) stoppedAccountCode(parent context.Context, account *Account, ge
 		return control.Result{Stage: "code_generation_failed", Message: "本机验证码生成失败；未重新登录或发送短信"}
 	}
 	return control.Result{OK: true, Code: code, CodeKind: "local", HideAt: time.Now().Add(time.Minute).UTC(), Message: "已使用原设备生成验证码"}
+}
+
+func (s *Server) storedCodeConfig(account *Account) (nativeadi.Config, error) {
+	missing := errors.New("code_identity_unavailable")
+	if account == nil || accountguard.Check(account.Dir) != nil {
+		return nativeadi.Config{}, missing
+	}
+	if !acceptedCheckpointReady(account.Dir, account.AppleID) {
+		return nativeadi.Config{}, missing
+	}
+	var device appleservices.Device
+	data, err := os.ReadFile(filepath.Join(account.Dir, "device.json"))
+	if err != nil || json.Unmarshal(data, &device) != nil || len(device.Identifier) != 16 || device.SerialNumber == "" {
+		return nativeadi.Config{}, missing
+	}
+	profile := filepath.Join(account.Dir, "native-adi")
+	var hardware struct {
+		Push struct {
+			Token []byte `plist:"token"`
+		} `plist:"push"`
+	}
+	data, err = os.ReadFile(filepath.Join(profile, "hw_info.plist"))
+	if err != nil {
+		return nativeadi.Config{}, missing
+	}
+	if _, err = plist.Unmarshal(data, &hardware); err != nil || len(hardware.Push.Token) != 32 {
+		return nativeadi.Config{}, missing
+	}
+	// The native helper may provision an empty profile. This path must only
+	// reuse an existing one, never silently create replacement device assets.
+	if info, err := os.Stat(filepath.Join(profile, "anisette_test", "state.plist")); err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return nativeadi.Config{}, missing
+	}
+	return nativeadi.Config{LibraryPath: s.config.Library, ProfileDir: profile, Python: s.config.Python, Identifier: device.Identifier, Serial: device.SerialNumber, PushToken: hardware.Push.Token}, nil
 }

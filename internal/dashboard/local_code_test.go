@@ -130,7 +130,14 @@ func TestStoppedAccountCodeFailureIsPrivate(t *testing.T) {
 
 func TestStoppedAccountCodeHTTPRoutesToLocalIdentity(t *testing.T) {
 	s, a := stoppedCodeFixture(t)
+	view := s.snapshot(context.Background())
+	if !view.CodeReady || view.Status.Running || view.ControlReady || view.Status.SessionVerified {
+		t.Fatal("local code readiness still depends on running device session")
+	}
 	os.Remove(filepath.Join(a.Dir, "native-adi", "anisette_test", "state.plist"))
+	if s.snapshot(context.Background()).CodeReady {
+		t.Fatal("missing identity advertised ready")
+	}
 	r := httptest.NewRequest("POST", s.URL()+"/api/action?account="+a.ID, strings.NewReader(`{"action":"code"}`))
 	r.Header.Set("X-App-Token", s.token)
 	r.Header.Set("Content-Type", "application/json")

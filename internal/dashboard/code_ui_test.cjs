@@ -23,8 +23,12 @@ const context=vm.createContext({Option:Element,console,Intl,Date,Math,URL,Map,Se
  await vm.runInContext("action('code')",context);
  assert.deepEqual(calls,['code']);assert.equal($('copyButton').disabled,false);assert.equal($('codeDisplay').classList.contains('shown'),true);assert.equal($('authState').textContent,'当前会话未验证');
  assert.ok($('sessionDescription').textContent.includes('401'));
- for(const [name,patch] of [['unready',{code_ready:false}],['stopped',{status:{...base.status,running:false}}],['protected',{status:{...base.status,protected:true,state:'account_locked'}}]]){
+ fixture={...structuredClone(base),control_ready:false,status:{...base.status,running:false,push_connected:false}};context.fixture=fixture;vm.runInContext('clearCode();render(fixture)',context);
+ assert.equal($('codeButton').disabled,false,'stopped worker disabled on-demand local code');
+ await vm.runInContext("action('code')",context);
+ assert.deepEqual(calls,['code','code']);assert.equal($('copyButton').disabled,false);
+ for(const [name,patch] of [['unready',{code_ready:false}],['protected',{status:{...base.status,protected:true,state:'account_locked'}}]]){
   fixture={...structuredClone(base),...patch};context.fixture=fixture;vm.runInContext('clearCode();render(fixture)',context);assert.equal($('codeButton').disabled,true,name+' enabled code button');
  }
- console.log('PASS: 401 permits manual code; no login/SMS action; health stays unverified; unready/stopped/protected disabled.');
+ console.log('PASS: 401 and stopped worker permit local code; no login/SMS action; unready/protected disabled.');
 })().catch(err=>{console.error(err.stack);process.exitCode=1;});

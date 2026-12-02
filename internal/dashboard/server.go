@@ -891,6 +891,10 @@ func (s *Server) snapshotFor(ctx context.Context, id string) view {
 	}
 	result.Status = normalizeHealth(dir, result.Status)
 	result.CodeReady = result.CodeReady && result.Status.Running && !result.Status.Protected && result.WorkerCapabilityState == "supported"
+	if !result.Status.Running && !result.Status.Protected && !result.Launching && !s.registrationInProgress(account) {
+		_, err := s.storedCodeConfig(account)
+		result.CodeReady = err == nil
+	}
 	if !control.PendingFresh(result.Pending, time.Now()) || result.Status.Protected {
 		result.Pending = nil
 	}
@@ -1405,15 +1409,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if action.Action == "code" {
-				if selected != nil && !s.accountStatus(selected).Running {
-					json.NewEncoder(w).Encode(s.stoppedAccountCode(r.Context(), selected, storedDeviceCode))
-					return
-				}
-				var live control.View
-				if s.callFor(r.Context(), dir, "/view", nil, &live) != nil || !slices.Contains(live.Capabilities, control.LocalCodeCapability) || !live.CodeReady {
-					json.NewEncoder(w).Encode(control.Result{Stage: "code_provider_unavailable", Message: "本机验证码模块未就绪或后台版本不支持独立生成"})
-					return
-				}
+				json.NewEncoder(w).Encode(s.accountCode(r.Context(), selected, dir))
+				return
 			}
 			if action.Action == "allow" || action.Action == "deny" {
 				var live control.View
