@@ -39,6 +39,7 @@ type Config struct {
 	ManualStart                                          bool
 }
 type Server struct {
+	backend    *backendLifecycle
 	config     Config
 	listener   net.Listener
 	http       *http.Server
@@ -129,19 +130,27 @@ type credentials struct {
 }
 
 func New(config Config) (*Server, error) {
-	if _, err := os.Stat(filepath.Join(config.Dir, ".workbench-restore.json")); err == nil {
-		return nil, errors.New("interrupted_restore_requires_recovery")
+	s, err := newServer(config)
+	if err != nil {
+		return nil, err
 	}
 	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", intString(config.Port)))
 	if err != nil {
 		return nil, errors.New("面板端口已被使用，请打开已运行的面板")
 	}
+	s.listener = listener
+	return s, nil
+}
+
+func newServer(config Config) (*Server, error) {
+	if _, err := os.Stat(filepath.Join(config.Dir, ".workbench-restore.json")); err == nil {
+		return nil, errors.New("interrupted_restore_requires_recovery")
+	}
 	key := make([]byte, 32)
-	if _, err = rand.Read(key); err != nil {
-		listener.Close()
+	if _, err := rand.Read(key); err != nil {
 		return nil, err
 	}
-	s := &Server{config: config, listener: listener, token: hex.EncodeToString(key)}
+	s := &Server{config: config, token: hex.EncodeToString(key)}
 	s.provisionMacPush = s.runMacPushProvisioner
 	if entries, err := s.loadAccountRegistry(); err != nil {
 		// Surfaced rather than swallowed: an unreadable registry previously
@@ -306,19 +315,28 @@ func maskAccount(appleID string) string {
 	return pieces[0][:1] + "***@" + pieces[1]
 }
 
-func (s *Server) URL() string { return "http://" + s.listener.Addr().String() }
+func (s *Server) URL() string {
+	if s.listener == nil {
+		return s.backend.callbackURL
+	}
+	return "http://" + s.listener.Addr().String()
+}
 func (s *Server) Serve(ctx context.Context) error {
-	go s.maintainWorkbench(ctx)
-	if !s.config.ManualStart {
-		go s.maintainRegistrations(ctx)
-		go s.maintainCNFamily(ctx)
+	if s.backend == nil {
+		if err := s.acquireBackendOwner(); err != nil {
+			return err
+		}
 	}
-	go func() { <-ctx.Done(); s.http.Close() }()
+	runDone := make(chan error, 1)
+	go func() { runDone <- s.RunBackend(ctx) }()
+	go func() { <-s.backend.done; _ = s.http.Close() }()
 	err := s.http.Serve(s.listener)
+	closeErr := s.CloseBackend(context.Background())
+	runErr := <-runDone
 	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+		err = nil
 	}
-	return err
+	return errors.Join(err, closeErr, runErr)
 }
 
 // accountStatus reads one account's worker state. Each account has its own
@@ -936,6 +954,9 @@ func (s *Server) startSavedAccount(ctx context.Context, account *Account) contro
 }
 
 func (s *Server) startInMode(ctx context.Context, dir string, creds credentials, account *Account, resume bool) control.Result {
+	if account != nil && s.forwardingBusy(ctx, account.ID) {
+		return control.Result{Stage: "forward_account_busy", Message: "转发配置正在管理此账号，请等待任务完成"}
+	}
 	if accountguard.Check(dir) != nil {
 		return protectedResult()
 	}
@@ -952,6 +973,9 @@ func (s *Server) startInMode(ctx context.Context, dir string, creds credentials,
 		return control.Result{Message: "正在启动，请稍等"}
 	}
 	defer s.launchMu.Unlock()
+	if account != nil && s.forwardingBusy(ctx, account.ID) {
+		return control.Result{Stage: "forward_account_busy", Message: "转发配置正在管理此账号，请等待任务完成"}
+	}
 	s.setMessage(account, "")
 	current := s.readStatusFrom(dir)
 	if current.Running {
@@ -1150,6 +1174,12 @@ func verificationNeedsAttention(reason string) bool {
 }
 
 func (s *Server) Bootstrap(ctx context.Context, appleID, password string) {
+	if s.backend == nil {
+		if err := s.acquireBackendOwner(); err != nil {
+			s.setMessage(nil, "apple_backend_owner_busy")
+			return
+		}
+	}
 	if s.config.ManualStart {
 		return
 	}
@@ -1158,16 +1188,16 @@ func (s *Server) Bootstrap(ctx context.Context, appleID, password string) {
 		dir = account.Dir
 	}
 	if appleID != "" && password != "" && !verificationNeedsAttention(s.readStatusFrom(dir).FailureReason) {
-		go func() {
+		s.trackRunner(func() {
 			result := s.Start(ctx, credentials{AppleID: appleID, Password: password})
 			if !result.OK {
 				s.mu.Lock()
 				s.message = result.Message
 				s.mu.Unlock()
 			}
-		}()
+		})
 	}
-	go func() {
+	s.trackRunner(func() {
 		s.accountsMu.Lock()
 		accounts := append([]*Account(nil), s.accounts...)
 		s.accountsMu.Unlock()
@@ -1191,7 +1221,7 @@ func (s *Server) Bootstrap(ctx context.Context, appleID, password string) {
 				s.setMessage(account, result.Message)
 			}
 		}
-	}()
+	})
 }
 func (s *Server) stop(ctx context.Context) error { return s.stopIn(ctx, s.config.Dir) }
 
@@ -1252,7 +1282,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
-	if r.Host != s.listener.Addr().String() {
+	if s.listener == nil || r.Host != s.listener.Addr().String() {
 		http.Error(w, "local host required", 403)
 		return
 	}
@@ -1263,181 +1293,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"message":"请刷新面板后重试"}`, 403)
 			return
 		}
-		switch {
-		case strings.HasPrefix(r.URL.Path, "/api/workbench/"):
-			s.serveWorkbench(w, r)
-			return
-		case r.Method == "GET" && r.URL.Path == "/api/network-config":
-			json.NewEncoder(w).Encode(networkConfiguration())
-			return
-		case r.Method == "POST" && r.URL.Path == "/api/mail-bridge/accounts":
-			s.serveMailBridgeAccounts(w, r)
-			return
-		case r.Method == "POST" && r.URL.Path == "/api/mail-bridge/credentials":
-			s.serveMailBridgeCredentials(w, r)
-			return
-		case r.URL.Path == "/api/register" || strings.HasPrefix(r.URL.Path, "/api/register/"):
-			s.serveRegistration(w, r)
-			return
-		case r.Method == "GET" && r.URL.Path == "/api/view":
-			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
-			defer cancel()
-			json.NewEncoder(w).Encode(s.snapshotFor(ctx, r.URL.Query().Get("account")))
-			return
-		case r.Method == "POST" && r.URL.Path == "/api/start":
-			var creds credentials
-			if !readJSON(w, r, &creds) {
+		if s.backend != nil {
+			callback := r.Method == "POST" && strings.HasPrefix(r.URL.Path, "/api/register/") && strings.HasSuffix(r.URL.Path, "/handoff")
+			if !s.beginBackendRequest(callback) {
+				http.Error(w, "apple_backend_stopping", http.StatusServiceUnavailable)
 				return
 			}
-			if account := r.URL.Query().Get("account"); account != "" {
-				json.NewEncoder(w).Encode(s.startAccount(r.Context(), s.lookup(account), creds))
-				return
-			}
-			json.NewEncoder(w).Encode(s.Start(r.Context(), creds))
-			return
-		case r.Method == "POST" && r.URL.Path == "/api/accounts/add":
-			// A new account always gets its own directory, so an existing
-			// account's session is never overwritten.
-			var creds credentials
-			if !readJSON(w, r, &creds) {
-				return
-			}
-			result, id := s.addAccount(r.Context(), creds)
-			result.AccountID = id
-			json.NewEncoder(w).Encode(result)
-			return
-		case r.Method == "POST" && r.URL.Path == "/api/accounts/remove":
-			var body struct {
-				ID string `json:"id"`
-			}
-			if !readJSON(w, r, &body) {
-				return
-			}
-			json.NewEncoder(w).Encode(s.removeAccount(r.Context(), body.ID))
-			return
-		case r.Method == "POST" && r.URL.Path == "/api/stop":
-			var body struct {
-				Account string `json:"account"`
-			}
-			if !readJSON(w, r, &body) {
-				return
-			}
-			if body.Account == "" {
-				body.Account = r.URL.Query().Get("account")
-			}
-			dir := s.config.Dir
-			if body.Account == "" {
-				if selected := s.lookup(""); selected != nil {
-					body.Account = selected.ID
-				}
-			}
-			if body.Account != "" {
-				account := s.lookup(body.Account)
-				if account == nil {
-					json.NewEncoder(w).Encode(control.Result{Message: "账号不存在"})
-					return
-				}
-				dir = account.Dir
-			}
-			result := control.Result{OK: true, Message: "后台已停止，登录状态已保留"}
-			if err := s.stopIn(r.Context(), dir); err != nil {
-				result.OK = false
-				result.Message = "后台停止未完成，请稍后查看"
-			}
-			json.NewEncoder(w).Encode(result)
-			return
-		case r.Method == "POST" && r.URL.Path == "/api/cn-family-background":
-			s.serveCNFamilyBackground(w, r)
-			return
-		case r.Method == "POST" && r.URL.Path == "/api/cn-family":
-			s.serveCNFamily(w, r)
-			return
-		case r.Method == "POST" && r.URL.Path == "/api/action":
-			selectedAccount := s.lookup(r.URL.Query().Get("account"))
-			if selectedAccount != nil && accountguard.Check(selectedAccount.Dir) != nil {
-				json.NewEncoder(w).Encode(protectedResult())
-				return
-			}
-			var action control.Action
-			if !readJSON(w, r, &action) {
-				return
-			}
-			dir := s.config.Dir
-			var selected *Account
-			if account := r.URL.Query().Get("account"); account != "" {
-				found := s.lookup(account)
-				if found == nil {
-					json.NewEncoder(w).Encode(control.Result{Message: "账号不存在"})
-					return
-				}
-				selected = found
-				dir = found.Dir
+			if callback {
+				defer s.backend.callbacks.Done()
 			} else {
-				selected = s.lookup("")
-				if selected != nil {
-					dir = selected.Dir
-				}
+				defer s.backend.requests.Done()
 			}
-			var result control.Result
-			if s.registrationInProgress(selected) && !(s.waitingCNPayment(selected) && cnPaymentAction(action.Action)) {
-				json.NewEncoder(w).Encode(control.Result{Message: "建号任务正在管理此账号，请在任务卡片操作"})
-				return
-			}
-			if selected != nil && action.Action == "family-remove-member" {
-				result = s.removeFamilyMember(r.Context(), selected, action.Code)
-				json.NewEncoder(w).Encode(result)
-				return
-			}
-			if selected != nil && (action.Action == "activation-plan" || action.Action == "activation-accept") {
-				result = s.activationAction(r.Context(), selected, action.Action == "activation-accept", action.Code)
-				json.NewEncoder(w).Encode(result)
-				return
-			}
-			if selected != nil && (action.Action == "family-info" || action.Action == "family-join-storage") {
-				result = s.familyAction(r.Context(), selected, action.Action == "family-join-storage")
-				cacheSafeActionResult(selected, &result)
-				json.NewEncoder(w).Encode(result)
-				return
-			}
-			// Storage reads use the accepted iCloud checkpoint even while the
-			// account worker is online. This keeps automatic cache maintenance
-			// from occupying the same control channel as HME and other commands.
-			if (action.Action == "storage-info" || action.Action == "storage-plan") && selected != nil && acceptedCheckpointReady(dir, selected.AppleID) {
-				result = s.acceptedStorageAction(r.Context(), selected, action.Action == "storage-plan")
-				cacheSafeActionResult(selected, &result)
-				json.NewEncoder(w).Encode(result)
-				return
-			}
-			if action.Action == "code" {
-				json.NewEncoder(w).Encode(s.accountCode(r.Context(), selected, dir))
-				return
-			}
-			if action.Action == "allow" || action.Action == "deny" {
-				var live control.View
-				if s.callFor(r.Context(), dir, "/view", nil, &live) != nil || !slices.Contains(live.Capabilities, "expiring-requests") || !control.PendingFresh(live.Pending, time.Now()) || live.Pending.ID != action.RequestID {
-					json.NewEncoder(w).Encode(control.Result{Stage: "request_expired_or_unsupported", Message: "登录请求已过期或后台不支持时效校验；未执行操作"})
-					return
-				}
-			}
-			if err := s.callFor(r.Context(), dir, "/action", action, &result); err != nil {
-				result.Message = err.Error()
-			}
-			if selected != nil && result.Family != nil && strings.HasPrefix(action.Action, "family-") {
-				helper := filepath.Join(filepath.Dir(s.config.Worker), "familyinspect.exe")
-				cacheCtx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
-				s.resolveFamilyOrganizer(cacheCtx, helper, selected, result.Family)
-				cancel()
-				if _, err := writeFamilyCache(selected, result.Family); err != nil {
-					result.Message = strings.TrimSpace(result.Message + "；本地家庭状态缓存未保存")
-				}
-			}
-			cacheSafeActionResult(selected, &result)
-			json.NewEncoder(w).Encode(result)
-			return
-		default:
-			http.NotFound(w, r)
-			return
 		}
+		s.serveAPI(w, r)
+		return
 	}
 	if r.Method != "GET" {
 		http.NotFound(w, r)
@@ -1491,4 +1360,194 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		data = bytes.Replace(data, []byte("<body>"), []byte("<body><p style=\"padding:12px 24px\"><a href=\"/\">返回 Apple 工作台</a></p>"), 1)
 	}
 	w.Write(data)
+}
+
+func (s *Server) serveAPI(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/api/workbench/"):
+		s.serveWorkbench(w, r)
+		return
+	case r.Method == "GET" && r.URL.Path == "/api/network-config":
+		json.NewEncoder(w).Encode(networkConfiguration())
+		return
+	case r.Method == "POST" && r.URL.Path == "/api/mail-bridge/accounts":
+		s.serveMailBridgeAccounts(w, r)
+		return
+	case r.Method == "POST" && r.URL.Path == "/api/mail-bridge/credentials":
+		s.serveMailBridgeCredentials(w, r)
+		return
+	case r.URL.Path == "/api/register" || strings.HasPrefix(r.URL.Path, "/api/register/"):
+		s.serveRegistration(w, r)
+		return
+	case r.Method == "GET" && r.URL.Path == "/api/view":
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+		json.NewEncoder(w).Encode(s.snapshotFor(ctx, r.URL.Query().Get("account")))
+		return
+	case r.Method == "POST" && r.URL.Path == "/api/start":
+		var creds credentials
+		if !readJSON(w, r, &creds) {
+			return
+		}
+		if account := r.URL.Query().Get("account"); account != "" {
+			json.NewEncoder(w).Encode(s.startAccount(r.Context(), s.lookup(account), creds))
+			return
+		}
+		json.NewEncoder(w).Encode(s.Start(r.Context(), creds))
+		return
+	case r.Method == "POST" && r.URL.Path == "/api/accounts/add":
+		// A new account always gets its own directory, so an existing
+		// account's session is never overwritten.
+		var creds credentials
+		if !readJSON(w, r, &creds) {
+			return
+		}
+		result, id := s.addAccount(r.Context(), creds)
+		result.AccountID = id
+		json.NewEncoder(w).Encode(result)
+		return
+	case r.Method == "POST" && r.URL.Path == "/api/accounts/remove":
+		var body struct {
+			ID string `json:"id"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		if s.forwardingBusy(r.Context(), body.ID) {
+			json.NewEncoder(w).Encode(control.Result{Stage: "forward_account_busy", Message: "转发配置正在管理此账号"})
+			return
+		}
+		json.NewEncoder(w).Encode(s.removeAccount(r.Context(), body.ID))
+		return
+	case r.Method == "POST" && r.URL.Path == "/api/stop":
+		var body struct {
+			Account string `json:"account"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		if body.Account == "" {
+			body.Account = r.URL.Query().Get("account")
+		}
+		dir := s.config.Dir
+		if body.Account == "" {
+			if selected := s.lookup(""); selected != nil {
+				body.Account = selected.ID
+			}
+		}
+		if body.Account != "" {
+			account := s.lookup(body.Account)
+			if account == nil {
+				json.NewEncoder(w).Encode(control.Result{Message: "账号不存在"})
+				return
+			}
+			dir = account.Dir
+		}
+		if s.forwardingBusy(r.Context(), body.Account) {
+			json.NewEncoder(w).Encode(control.Result{Stage: "forward_account_busy", Message: "转发配置正在管理此账号"})
+			return
+		}
+		result := control.Result{OK: true, Message: "后台已停止，登录状态已保留"}
+		if err := s.stopIn(r.Context(), dir); err != nil {
+			result.OK = false
+			result.Message = "后台停止未完成，请稍后查看"
+		}
+		json.NewEncoder(w).Encode(result)
+		return
+	case r.Method == "POST" && r.URL.Path == "/api/cn-family-background":
+		s.serveCNFamilyBackground(w, r)
+		return
+	case r.Method == "POST" && r.URL.Path == "/api/cn-family":
+		s.serveCNFamily(w, r)
+		return
+	case r.Method == "POST" && r.URL.Path == "/api/action":
+		selectedAccount := s.lookup(r.URL.Query().Get("account"))
+		if selectedAccount != nil && accountguard.Check(selectedAccount.Dir) != nil {
+			json.NewEncoder(w).Encode(protectedResult())
+			return
+		}
+		var action control.Action
+		if !readJSON(w, r, &action) {
+			return
+		}
+		dir := s.config.Dir
+		var selected *Account
+		if account := r.URL.Query().Get("account"); account != "" {
+			found := s.lookup(account)
+			if found == nil {
+				json.NewEncoder(w).Encode(control.Result{Message: "账号不存在"})
+				return
+			}
+			selected = found
+			dir = found.Dir
+		} else {
+			selected = s.lookup("")
+			if selected != nil {
+				dir = selected.Dir
+			}
+		}
+		if selected != nil && s.forwardingBusy(r.Context(), selected.ID) {
+			json.NewEncoder(w).Encode(control.Result{Stage: "forward_account_busy", Message: "转发配置正在管理此账号"})
+			return
+		}
+		var result control.Result
+		if s.registrationInProgress(selected) && !(s.waitingCNPayment(selected) && cnPaymentAction(action.Action)) {
+			json.NewEncoder(w).Encode(control.Result{Message: "建号任务正在管理此账号，请在任务卡片操作"})
+			return
+		}
+		if selected != nil && action.Action == "family-remove-member" {
+			result = s.removeFamilyMember(r.Context(), selected, action.Code)
+			json.NewEncoder(w).Encode(result)
+			return
+		}
+		if selected != nil && (action.Action == "activation-plan" || action.Action == "activation-accept") {
+			result = s.activationAction(r.Context(), selected, action.Action == "activation-accept", action.Code)
+			json.NewEncoder(w).Encode(result)
+			return
+		}
+		if selected != nil && (action.Action == "family-info" || action.Action == "family-join-storage") {
+			result = s.familyAction(r.Context(), selected, action.Action == "family-join-storage")
+			cacheSafeActionResult(selected, &result)
+			json.NewEncoder(w).Encode(result)
+			return
+		}
+		// Storage reads use the accepted iCloud checkpoint even while the
+		// account worker is online. This keeps automatic cache maintenance
+		// from occupying the same control channel as HME and other commands.
+		if (action.Action == "storage-info" || action.Action == "storage-plan") && selected != nil && acceptedCheckpointReady(dir, selected.AppleID) {
+			result = s.acceptedStorageAction(r.Context(), selected, action.Action == "storage-plan")
+			cacheSafeActionResult(selected, &result)
+			json.NewEncoder(w).Encode(result)
+			return
+		}
+		if action.Action == "code" {
+			json.NewEncoder(w).Encode(s.accountCode(r.Context(), selected, dir))
+			return
+		}
+		if action.Action == "allow" || action.Action == "deny" {
+			var live control.View
+			if s.callFor(r.Context(), dir, "/view", nil, &live) != nil || !slices.Contains(live.Capabilities, "expiring-requests") || !control.PendingFresh(live.Pending, time.Now()) || live.Pending.ID != action.RequestID {
+				json.NewEncoder(w).Encode(control.Result{Stage: "request_expired_or_unsupported", Message: "登录请求已过期或后台不支持时效校验；未执行操作"})
+				return
+			}
+		}
+		if err := s.callFor(r.Context(), dir, "/action", action, &result); err != nil {
+			result.Message = err.Error()
+		}
+		if selected != nil && result.Family != nil && strings.HasPrefix(action.Action, "family-") {
+			helper := filepath.Join(filepath.Dir(s.config.Worker), "familyinspect.exe")
+			cacheCtx, cancel := context.WithTimeout(r.Context(), 35*time.Second)
+			s.resolveFamilyOrganizer(cacheCtx, helper, selected, result.Family)
+			cancel()
+			if _, err := writeFamilyCache(selected, result.Family); err != nil {
+				result.Message = strings.TrimSpace(result.Message + "；本地家庭状态缓存未保存")
+			}
+		}
+		cacheSafeActionResult(selected, &result)
+		json.NewEncoder(w).Encode(result)
+		return
+	default:
+		http.NotFound(w, r)
+		return
+	}
 }

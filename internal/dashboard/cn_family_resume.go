@@ -62,7 +62,7 @@ func (s *Server) resumeCNPayment(w http.ResponseWriter, r *http.Request, id stri
 		http.Error(w, `{"message":"续跑启动失败"}`, 500)
 		return
 	}
-	go func() {
+	s.trackRunner(func() {
 		_ = command.Wait()
 		s.registerMu.Lock()
 		defer s.registerMu.Unlock()
@@ -72,6 +72,6 @@ func (s *Server) resumeCNPayment(w http.ResponseWriter, r *http.Request, id stri
 		now := time.Now().UTC()
 		meta.ExitCode, meta.FinishedAt = &code, &now
 		_ = writeRegisterJSON(filepath.Join(folder, "panel.json"), meta)
-	}()
+	})
 	json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": "正在核验付款容量并继续；不会重复下单"})
 }

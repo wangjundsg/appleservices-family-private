@@ -203,6 +203,23 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 	}
 	var request map[string]any
 	switch {
+	case path == "forwarding" && r.Method == "GET":
+		request = map[string]any{"operation": "forward_catalog"}
+	case path == "forwarding" && r.Method == "POST":
+		var body struct {
+			RequestKey string   `json:"requestKey"`
+			Accounts   []string `json:"accounts"`
+			Provider   string   `json:"provider"`
+			Selector   string   `json:"selector"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		if err := s.syncWorkbenchAccounts(ctx); err != nil {
+			workbenchError(w, err)
+			return
+		}
+		request = map[string]any{"operation": "forward_start", "requestKey": body.RequestKey, "accounts": body.Accounts, "provider": body.Provider, "selector": body.Selector}
 	case path == "release-protection" && r.Method == "POST":
 		var body struct {
 			Account   string `json:"account"`
@@ -335,11 +352,12 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var body struct {
-			RequestKey  string   `json:"requestKey"`
-			Kind        string   `json:"kind"`
-			Count       int      `json:"count"`
-			Accounts    []string `json:"accounts"`
-			ProxyNodeID *string  `json:"proxyNodeId"`
+			RequestKey             string   `json:"requestKey"`
+			Kind                   string   `json:"kind"`
+			Count                  int      `json:"count"`
+			Accounts               []string `json:"accounts"`
+			ProxyNodeID            *string  `json:"proxyNodeId"`
+			ForwardAfterActivation *bool    `json:"forwardAfterActivation"`
 		}
 		if !readJSON(w, r, &body) {
 			return
@@ -361,6 +379,9 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		request = map[string]any{"operation": "create_batch", "requestKey": body.RequestKey, "kind": body.Kind, "count": body.Count, "accounts": body.Accounts}
+		if body.ForwardAfterActivation != nil {
+			request["forwardAfterActivation"] = *body.ForwardAfterActivation
+		}
 		if body.ProxyNodeID != nil {
 			request["proxyNodeId"] = *body.ProxyNodeID
 		}
@@ -494,6 +515,7 @@ func (s *Server) maintainWorkbench(ctx context.Context) {
 			handoffChecked = time.Now()
 			_ = s.workbenchCall(ctx, map[string]any{"operation": "automatic_recovery"}, nil)
 			_ = s.workbenchCall(ctx, map[string]any{"operation": "handoff_reconcile"}, nil)
+			_ = s.workbenchCall(ctx, map[string]any{"operation": "forward_automatic"}, nil)
 		}
 		if time.Since(backupChecked) >= time.Minute {
 			backupChecked = time.Now()
@@ -537,6 +559,10 @@ func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
 	}
 	if task.Kind == "proxy_check" {
 		s.executeWorkbenchProxyCheck(ctx, task)
+		return
+	}
+	if task.Kind == "forward" {
+		s.executeWorkbenchForward(ctx, task)
 		return
 	}
 	if task.Kind == "family" {
@@ -642,7 +668,7 @@ func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
 		return
 	}
 	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
+	s.trackRunner(func() { done <- command.Wait() })
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {

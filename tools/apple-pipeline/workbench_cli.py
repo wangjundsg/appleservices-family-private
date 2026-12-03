@@ -57,6 +57,10 @@ def public_profile(profile):
 def dispatch(store, request):
     operation = request['operation']
 
+    if operation.startswith('forward_'):
+        from workbench_forwarding import dispatch as forward_dispatch
+        return forward_dispatch(store, request)
+
     if operation == 'pending_operations':
         with store.connection() as db:
             return [dict(r) for r in db.execute("SELECT step FROM operations WHERE task_id=? AND state='unknown' ORDER BY rowid", (request['id'],))]
@@ -204,16 +208,23 @@ def dispatch(store, request):
         store.save_profile(validate_profile(profile))
         return public_profile(store.profile())
     if operation == 'create_batch':
+        forward_after = request.get('forwardAfterActivation', True)
+        if type(forward_after) is not bool:
+            raise ValueError('forward_preference_invalid')
         with store.connection() as db:
             existing = db.execute('SELECT snapshot FROM batches WHERE request_key=?', (request['requestKey'],)).fetchone()
         if existing:
             original = json.loads(existing['snapshot'])
             if original.get('_proxy_request') != request.get('proxyNodeId'):
                 raise ValueError('idempotency_conflict')
+            if request['kind'] in ('create', 'activate') and original.get('forwardAfterActivation', True) != forward_after:
+                raise ValueError('idempotency_conflict')
             return {'id': store.create_batch(request['requestKey'], request['kind'], request['count'], original, request.get('accounts'))}
         profile = store.profile()
         if profile is None:
             raise ValueError('profile_required')
+        if request['kind'] in ('create', 'activate'):
+            profile['forwardAfterActivation'] = forward_after
         if request['kind'] == 'create' and not profile['phoneCountries']:
             raise ValueError('phone_countries_required')
         if request['kind'] == 'create' and not profile.get('resources', {}).get('captchaKey'):
@@ -299,7 +310,8 @@ def dispatch(store, request):
     if operation == 'accounts':
         return store.accounts()
     if operation == 'account_details':
-        return store.account_details(request['id'])
+        from workbench_forwarding import details
+        return {**store.account_details(request['id']), 'forwarding': details(store, request['id'])}
     if operation == 'families':
         rows = store.families()
         with store.connection() as db:

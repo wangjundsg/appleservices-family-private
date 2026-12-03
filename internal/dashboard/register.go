@@ -595,7 +595,7 @@ func (s *Server) startRegistration(body registerRequest) (string, error) {
 		_ = writeRegisterJSON(filepath.Join(folder, "panel.json"), meta)
 		return "", errors.New("产线启动失败，请检查 Python 配置")
 	}
-	go func() {
+	s.trackRunner(func() {
 		_ = command.Wait()
 		code := command.ProcessState.ExitCode()
 		now := time.Now().UTC()
@@ -604,7 +604,7 @@ func (s *Server) startRegistration(body registerRequest) (string, error) {
 		meta.ExitCode, meta.FinishedAt = &code, &now
 		_ = writeRegisterJSON(filepath.Join(folder, "panel.json"), meta)
 		s.registerMu.Unlock()
-	}()
+	})
 	return id, nil
 }
 
@@ -900,6 +900,9 @@ func (s *Server) maintainRegistrations(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		files, _ := filepath.Glob(filepath.Join(s.registerRoot(), "reg-*", "panel.json"))
 		if len(files) > 0 {
 			// Per-job Python locks exclude active children and other panel instances.

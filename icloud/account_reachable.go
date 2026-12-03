@@ -39,12 +39,14 @@ type AppleAccountClient struct {
 }
 
 type savedAppleAccountSession struct {
-	AppleID   string      `json:"apple_id"`
-	APIBase   string      `json:"api_base"`
-	APIKey    string      `json:"api_key"`
-	SCNT      string      `json:"scnt,omitempty"`
-	Cookies   []hmeCookie `json:"cookies"`
-	UpdatedAt time.Time   `json:"updated_at"`
+	AppleID       string          `json:"apple_id"`
+	APIBase       string          `json:"api_base"`
+	APIKey        string          `json:"api_key"`
+	SCNT          string          `json:"scnt,omitempty"`
+	Cookies       []hmeCookie     `json:"cookies"`
+	UpdatedAt     time.Time       `json:"updated_at"`
+	PendingEmail  string          `json:"pending_email,omitempty"`
+	PendingVerify json.RawMessage `json:"pending_verify,omitempty"`
 }
 
 type portalBootstrap struct {
@@ -96,6 +98,7 @@ func (c *AppleAccountClient) loadSavedSession() error {
 		return errors.New("saved Apple Account session binding is invalid")
 	}
 	c.apiBase, c.apiKey, c.portalSCNT = strings.TrimRight(saved.APIBase, "/"), saved.APIKey, saved.SCNT
+	c.pendingEmail, c.pendingVerify = saved.PendingEmail, saved.PendingVerify
 	for _, item := range saved.Cookies {
 		u, parseErr := url.Parse(item.Scope)
 		if parseErr != nil || u.Scheme != "https" || u.Hostname() == "" || item.Name == "" {
@@ -111,6 +114,7 @@ func (c *AppleAccountClient) saveSession() error {
 		return nil
 	}
 	saved := savedAppleAccountSession{AppleID: c.appleID, APIBase: c.apiBase, APIKey: c.apiKey, SCNT: c.portalSCNT, UpdatedAt: time.Now().UTC()}
+	saved.PendingEmail, saved.PendingVerify = c.pendingEmail, c.pendingVerify
 	scopes := []string{"https://appleid.apple.com", "https://idmsa.apple.com", c.apiBase}
 	seen := map[string]bool{}
 	for _, scope := range scopes {
@@ -509,8 +513,11 @@ func (c *AppleAccountClient) BeginReachableEmail(ctx context.Context, address, p
 	}
 	c.pendingEmail, c.pendingVerify = address, append(json.RawMessage(nil), challenge.VerificationID...)
 	c.lastStage, c.lastHTTP = "", 0
-	return nil
+	return c.saveSession()
 }
+
+// PendingReachableEmail is account-bound; the challenge itself never leaves the client.
+func (c *AppleAccountClient) PendingReachableEmail() string { return c.pendingEmail }
 
 func (c *AppleAccountClient) VerifyReachableEmail(ctx context.Context, code string) error {
 	code = strings.TrimSpace(code)
@@ -532,7 +539,7 @@ func (c *AppleAccountClient) VerifyReachableEmail(ctx context.Context, code stri
 		return errors.New("Apple Account did not confirm the reachable email")
 	}
 	c.pendingEmail, c.pendingVerify = "", nil
-	return nil
+	return c.saveSession()
 }
 
 func (c *AppleAccountClient) HasReachableEmail(ctx context.Context, address string) bool {

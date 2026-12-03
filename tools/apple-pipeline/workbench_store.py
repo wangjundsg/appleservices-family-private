@@ -14,7 +14,7 @@ import uuid
 
 
 STATES = ('queued', 'running', 'succeeded', 'failed', 'needs_review', 'stopped', 'waiting')
-KINDS = ('create', 'activate', 'verify', 'family', 'proxy_check')
+KINDS = ('create', 'activate', 'verify', 'family', 'proxy_check', 'forward')
 # Supplier USD quotes have fractional cents. Store USD millionths, VND dong.
 CURRENCY_SCALE = {'USD': 1000000, 'VND': 1}
 
@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS accounts (
  metadata TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS batches (
  id TEXT PRIMARY KEY, request_key TEXT NOT NULL UNIQUE, request_hash TEXT NOT NULL,
- kind TEXT NOT NULL CHECK(kind IN ('create','activate','verify','family','proxy_check')),
+ kind TEXT NOT NULL CHECK(kind IN ('create','activate','verify','family','proxy_check','forward')),
  snapshot TEXT NOT NULL, created_at REAL NOT NULL, stopped INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tasks (
  id TEXT PRIMARY KEY, batch_id TEXT NOT NULL REFERENCES batches(id), ordinal INTEGER NOT NULL,
@@ -122,6 +122,28 @@ class Store:
             if version not in (0, 1):
                 raise ValueError('unsupported_database_version')
             db.executescript(SCHEMA)
+            # Rebuild only the constrained parent table; child FK names stay intact.
+            definition = db.execute("SELECT sql FROM sqlite_master WHERE name='batches'").fetchone()[0]
+            if "'forward'" not in definition:
+                db.execute('PRAGMA foreign_keys=OFF')
+                db.execute('BEGIN IMMEDIATE')
+                try:
+                    definition = db.execute("SELECT sql FROM sqlite_master WHERE name='batches'").fetchone()[0]
+                    if "'forward'" not in definition:
+                        db.execute(definition.replace('batches', 'batches_forward_migration', 1).replace("'proxy_check'", "'proxy_check','forward'"))
+                        db.execute('INSERT INTO batches_forward_migration SELECT * FROM batches')
+                        db.execute('DROP TABLE batches')
+                        db.execute('ALTER TABLE batches_forward_migration RENAME TO batches')
+                        if db.execute('PRAGMA foreign_key_check').fetchone():
+                            raise ValueError('forward_migration_integrity_failed')
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
+                finally:
+                    db.execute('PRAGMA foreign_keys=ON')
+            from workbench_forwarding import SCHEMA as FORWARDING_SCHEMA
+            db.executescript(FORWARDING_SCHEMA)
             from workbench_commerce import SCHEMA as COMMERCE_SCHEMA
             db.executescript(COMMERCE_SCHEMA)
             from workbench_family_auto import SCHEMA as FAMILY_AUTO_SCHEMA
@@ -163,7 +185,7 @@ class Store:
         if account_ids and (len(account_ids) != count or len(set(account_ids)) != count):
             raise ValueError('invalid_accounts')
         planner = kind == 'family' and type(snapshot.get('_familyAuto')) is int and 1 <= snapshot['_familyAuto'] <= 100 and count == 1 and not account_ids
-        if kind in ('activate', 'verify', 'family') and not account_ids and not planner:
+        if kind in ('activate', 'verify', 'family', 'forward') and not account_ids and not planner:
             raise ValueError('accounts_required')
         digest = hashlib.sha256(encode([kind, count, snapshot, account_ids]).encode()).hexdigest()
         now, batch = time.time(), identifier('batch')
@@ -222,6 +244,9 @@ class Store:
                 batch = dict(row)
                 batch['snapshot'] = json.loads(batch['snapshot'])
                 batch['tasks'] = [dict(t) for t in db.execute('SELECT t.*,a.email FROM tasks t LEFT JOIN accounts a ON a.id=t.account_id WHERE t.batch_id=? ORDER BY t.ordinal', (row['id'],))]
+                if batch['kind'] == 'forward':
+                    for task in batch['tasks']:
+                        task['readbackRetry'] = task['state'] == 'needs_review'
                 if batch['kind'] == 'family' and batch['snapshot'].get('_systemRecovery'):
                     from workbench_recovery import RECOVERABLE
                     for task in batch['tasks']:
@@ -257,6 +282,9 @@ class Store:
             raise ValueError('invalid_retry')
         with self.transaction() as db:
             now = time.time()
+            owner = db.execute('SELECT t.account_id,b.kind FROM tasks t JOIN batches b ON b.id=t.batch_id WHERE t.id=?', (task,)).fetchone()
+            if owner and owner['kind'] == 'forward' and state == 'waiting' and db.execute("SELECT 1 FROM operations WHERE task_id=? AND state='unknown'", (task,)).fetchone():
+                state = 'needs_review'
             changed = db.execute("UPDATE attempts SET state=?,finished_at=? WHERE id=? AND task_id=? AND state='running'",
                                  (state, now, attempt, task)).rowcount
             if changed != 1:
@@ -264,7 +292,10 @@ class Store:
             db.execute('UPDATE tasks SET state=?,stage=?,reason=?,retryable=?,updated_at=? WHERE id=?',
                        (state, stage, reason, int(retryable), now, task))
             self._event(db, task, attempt, state, stage, reason, now)
-            owner = db.execute('SELECT t.account_id,b.kind FROM tasks t JOIN batches b ON b.id=t.batch_id WHERE t.id=?', (task,)).fetchone()
+            if owner['account_id'] and owner['kind'] in ('create', 'activate') and state == 'succeeded':
+                snapshot = db.execute('SELECT b.snapshot FROM batches b JOIN tasks t ON t.batch_id=b.id WHERE t.id=?', (task,)).fetchone()
+                if json.loads(snapshot[0]).get('forwardAfterActivation') is True:
+                    db.execute("INSERT OR IGNORE INTO forwarding_automatic(account_id,source_task,state) VALUES(?,?,'waiting')", (owner['account_id'], task))
             if owner['account_id'] and owner['kind'] == 'verify':
                 record = db.execute('SELECT metadata FROM accounts WHERE id=?', (owner['account_id'],)).fetchone()
                 metadata = json.loads(record['metadata'])
@@ -292,7 +323,8 @@ class Store:
             if db.execute('SELECT 1 FROM mailbox_pool WHERE source_task_id=?', (task,)).fetchone() or db.execute('SELECT 1 FROM mailbox_reuses WHERE source_task_id=?', (task,)).fetchone():
                 raise ValueError('mailbox_retained')
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task,)).fetchone()
-            if not row or row['state'] != 'failed' or not row['retryable']:
+            forward_readback = row and row['state'] == 'needs_review' and db.execute("SELECT 1 FROM batches WHERE id=? AND kind='forward'", (row['batch_id'],)).fetchone()
+            if not forward_readback and (not row or row['state'] != 'failed' or not row['retryable']):
                 raise ValueError('task_not_retryable')
             unresolved = db.execute("SELECT 1 FROM orders WHERE task_id=? AND state IN ('intent','pending','unknown','needs_review')", (task,)).fetchone()
             if unresolved:
@@ -321,6 +353,12 @@ class Store:
                    'account_region_requires_verification', 'account_password_required'}
         with self.transaction() as db:
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task,)).fetchone()
+            if row and db.execute("SELECT 1 FROM batches WHERE id=? AND kind='forward'", (row['batch_id'],)).fetchone():
+                allowed |= {'forward_hme_unavailable', 'account_not_activated', 'forward_hme_read_required',
+                            'forward_bound_mailbox_unavailable', 'forward_source_unavailable',
+                            'forward_source_rate_limited', 'forward_receipt_bridge_required',
+                            'forward_source_not_configured',
+                            'forward_receipt_draining', 'forward_mapping_unavailable'}
             if not row or row['state'] != 'waiting' or row['reason'] not in allowed:
                 raise ValueError('task_not_continuable')
             if db.execute("SELECT 1 FROM operations WHERE task_id=? AND state!='succeeded' AND NOT(step='subscription-buy' AND state='rejected')", (task,)).fetchone():

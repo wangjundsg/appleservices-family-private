@@ -128,7 +128,7 @@ func (s *Server) executeWorkbenchActivationRecovery(ctx context.Context, task wo
 		return
 	}
 	done := make(chan error, 1)
-	go func() { done <- command.Wait() }()
+	s.trackRunner(func() { done <- command.Wait() })
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	for {

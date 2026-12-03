@@ -53,7 +53,7 @@ func (s *Server) resumeMailbox(w http.ResponseWriter, r *http.Request, id string
 		http.Error(w, `{"message":"购邮续跑启动失败"}`, 500)
 		return
 	}
-	go func() {
+	s.trackRunner(func() {
 		_ = command.Wait()
 		s.registerMu.Lock()
 		defer s.registerMu.Unlock()
@@ -62,6 +62,6 @@ func (s *Server) resumeMailbox(w http.ResponseWriter, r *http.Request, id string
 		code, now := command.ProcessState.ExitCode(), time.Now().UTC()
 		meta.ExitCode, meta.FinishedAt = &code, &now
 		_ = writeRegisterJSON(filepath.Join(folder, "panel.json"), meta)
-	}()
+	})
 	json.NewEncoder(w).Encode(map[string]any{"ok": true, "message": "继续原任务，先核对原邮箱订单"})
 }

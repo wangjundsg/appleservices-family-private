@@ -116,11 +116,15 @@ func (s *Server) mailBridgeExportEligibility(account *Account, manual bool) (boo
 }
 
 func (s *Server) serveMailBridgeAccounts(w http.ResponseWriter, r *http.Request) {
+	_ = json.NewEncoder(w).Encode(map[string]any{"accounts": s.bridgeAccounts(r.Context())})
+}
+
+func (s *Server) bridgeAccounts(ctx context.Context) []mailBridgeAccount {
 	s.accountsMu.Lock()
 	accounts := append([]*Account(nil), s.accounts...)
 	s.accountsMu.Unlock()
 	items := make([]mailBridgeAccount, 0, len(accounts))
-	allowed := s.mailBridgeAuthorizations(r.Context())
+	allowed := s.mailBridgeAuthorizations(ctx)
 	for _, account := range accounts {
 		if strings.TrimSpace(account.AppleID) == "" {
 			continue
@@ -138,7 +142,7 @@ func (s *Server) serveMailBridgeAccounts(w http.ResponseWriter, r *http.Request)
 		}
 		items = append(items, mailBridgeAccount{ID: account.ID, AppleID: account.AppleID, Ready: ready, Reason: reason, FamilyRole: role})
 	}
-	_ = json.NewEncoder(w).Encode(map[string]any{"accounts": items})
+	return items
 }
 
 func (s *Server) serveMailBridgeCredentials(w http.ResponseWriter, r *http.Request) {
@@ -149,16 +153,27 @@ func (s *Server) serveMailBridgeCredentials(w http.ResponseWriter, r *http.Reque
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 	defer cancel()
+	credentials, ok := s.bridgeCredentials(ctx, account)
+	if !ok {
+		http.Error(w, `{"message":"bridge credentials unavailable"}`, http.StatusConflict)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(credentials)
+}
+
+func (s *Server) bridgeCredentials(ctx context.Context, account *Account) (control.BridgeCredentials, bool) {
 	var credentials control.BridgeCredentials
+	if account == nil || !s.mailBridgeReady(account) {
+		return credentials, false
+	}
 	credentials.AppleID, credentials.Password = account.AppleID, s.workbenchPassword(ctx, account.ID)
 	if credentials.Password == "" {
 		_ = s.callFor(ctx, account.Dir, "/bridge-credentials", struct{}{}, &credentials)
 	}
 	if credentials.Password == "" || !strings.EqualFold(strings.TrimSpace(credentials.AppleID), strings.TrimSpace(account.AppleID)) || !s.mailBridgeReady(account) {
-		http.Error(w, `{"message":"bridge credentials unavailable"}`, http.StatusConflict)
-		return
+		return control.BridgeCredentials{}, false
 	}
-	_ = json.NewEncoder(w).Encode(credentials)
+	return credentials, true
 }
 
 func (s *Server) manualBridgeEligibility(account *Account) (bool, string) {
