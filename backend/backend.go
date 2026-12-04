@@ -12,8 +12,15 @@ type Config = dashboard.Config
 type ForwardingReadback = dashboard.ForwardingReadback
 type DeviceAccount = dashboard.DeviceAccount
 type ProductionAccount = dashboard.ProductionAccount
+type EnsureAccountResult = dashboard.EnsureAccountResult
 
 type Backend struct{ server *dashboard.Server }
+
+// EnsureAccount attaches an existing Apple identity; it never registers an Apple ID.
+// Only an explicitly authorized host operation may call this with its saved password.
+func (b *Backend) EnsureAccount(ctx context.Context, stableOperationKey, appleID, savedPassword string) (EnsureAccountResult, error) {
+	return b.server.EnsureAccount(ctx, stableOperationKey, appleID, savedPassword)
+}
 
 func New(config Config, callbackURL string) (*Backend, error) {
 	s, err := dashboard.NewBackend(config, callbackURL)

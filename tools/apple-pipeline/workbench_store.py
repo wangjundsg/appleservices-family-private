@@ -469,7 +469,7 @@ class Store:
             db.execute('UPDATE orders SET state=?,receipt=?,provider_order_id=COALESCE(?,provider_order_id),amount_minor=COALESCE(?,amount_minor) WHERE intent_key=?',
                        (state, encode(previous), provider_order_id, amount_minor, intent_key))
 
-    def account(self, account_id, email, password, region, device_dir, metadata=None, created_at=None):
+    def account(self, account_id, email, password, region, device_dir, metadata=None, created_at=None, fill_password=False):
         if not account_id or not email or not device_dir or not re.fullmatch(r'(?:[A-Z]{2})?', region):
             raise ValueError('invalid_account')
         with self.transaction() as db:
@@ -477,6 +477,8 @@ class Store:
             if old and (old['email'].lower() != email.lower() or old['device_dir'] != device_dir):
                 raise ValueError('account_identity_conflict')
             if old:
+                if fill_password:
+                    password = old['password'] or password
                 if region and old['region'] and region != old['region']:
                     raise ValueError('account_region_conflict')
                 db.execute('UPDATE accounts SET password=?,region=?,metadata=? WHERE id=?',

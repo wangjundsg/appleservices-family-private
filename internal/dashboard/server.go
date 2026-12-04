@@ -47,9 +47,12 @@ type Server struct {
 	launchMu   sync.Mutex
 	registerMu sync.Mutex
 	handoffMu  sync.Mutex
-	mu         sync.Mutex
-	launching  bool
-	message    string
+	ensureMu   sync.Mutex
+	// launchMu protects the PID observed before a worker publishes runtime.json.
+	launchedWorkers map[string]int
+	mu              sync.Mutex
+	launching       bool
+	message         string
 	// accounts holds every registered account. The legacy single-account
 	// fields below address the account whose directory is Config.Dir, so the
 	// original one-account behaviour and its tests keep working unchanged.
@@ -222,6 +225,14 @@ func (s *Server) listAccounts(ctx context.Context) []AccountView {
 // addAccount registers a new account in its own directory. It never reuses or
 // overwrites an existing account's directory or credentials.
 func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Result, string) {
+	result, id := s.addAccountWorkspace(creds)
+	if result.OK {
+		result = s.startAccount(ctx, s.lookup(id), creds)
+	}
+	return result, id
+}
+
+func (s *Server) addAccountWorkspace(creds credentials) (control.Result, string) {
 	if strings.TrimSpace(creds.AppleID) == "" {
 		return control.Result{Message: "缺少必填字段 apple_id"}, ""
 	}
@@ -271,8 +282,7 @@ func (s *Server) addAccount(ctx context.Context, creds credentials) (control.Res
 	account := &Account{ID: entry.ID, Name: entry.Name, AppleID: entry.AppleID, Dir: entry.Dir}
 	s.accounts = append(s.accounts, account)
 	s.accountsMu.Unlock()
-	result := s.startAccount(ctx, account, creds)
-	return result, id
+	return control.Result{OK: true}, id
 }
 
 // removeAccount stops one account and unregisters it. Its directory is kept on
@@ -978,6 +988,24 @@ func (s *Server) startInMode(ctx context.Context, dir string, creds credentials,
 	}
 	s.setMessage(account, "")
 	current := s.readStatusFrom(dir)
+	if ctx.Value(ensureAccountStartKey{}) == true {
+		pid := s.launchedWorkers[dir]
+		if current.Running || (pid > 0 && s.ownsIn(pid, dir)) {
+			return control.Result{OK: true, Stage: "existing_worker", WorkerPID: pid}
+		}
+		var task struct {
+			Busy bool `json:"busy"`
+		}
+		if account == nil || s.workbenchCall(ctx, map[string]any{"operation": "ensure_account_busy", "id": account.ID}, &task) != nil {
+			return control.Result{Stage: "account_task_state_unavailable"}
+		}
+		if task.Busy {
+			return control.Result{Stage: "account_task_active"}
+		}
+		if err := archiveActivationAttempt(dir); err != nil {
+			return control.Result{Stage: "activation_evidence_archive_failed"}
+		}
+	}
 	if current.Running {
 		// A password supplied for an already-running account is an explicit
 		// reconnect request. Do not silently report the old passwordless worker
@@ -1058,6 +1086,10 @@ func (s *Server) startInMode(ctx context.Context, dir string, creds credentials,
 	if command.Start() != nil {
 		return control.Result{Message: "后台启动失败，请检查本机依赖"}
 	}
+	if s.launchedWorkers == nil {
+		s.launchedWorkers = make(map[string]int)
+	}
+	s.launchedWorkers[dir] = command.Process.Pid
 	go func() {
 		if err := command.Wait(); err != nil {
 			message := "后台已停止"

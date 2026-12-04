@@ -66,6 +66,15 @@ def public_profile(profile):
 def dispatch(store, request):
     operation = request['operation']
 
+    if operation == 'ensure_account_credentials':
+        store.account(request['id'], request['email'], request.get('password', ''), '',
+                      request['device_dir'], fill_password=True)
+        return {'ok': True}
+
+    if operation == 'ensure_account_busy':
+        with store.connection() as db:
+            return {'busy': db.execute("SELECT 1 FROM tasks WHERE account_id=? AND state IN ('queued','running','waiting') LIMIT 1", (request['id'],)).fetchone() is not None}
+
     if operation == 'production_credentials':
         with store.connection() as db:
             row = db.execute('SELECT email,password FROM accounts WHERE id=?', (request['id'],)).fetchone()
