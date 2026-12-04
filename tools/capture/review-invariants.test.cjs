@@ -17,10 +17,36 @@ const { test } = require("node:test");
 const dir = __dirname;
 const read = (name) => fs.readFileSync(path.join(dir, name), "utf8");
 
+test("Forge attachment keeps its existing context and fingerprint parameters", async () => {
+  const source = read('create-account.cjs');
+  const start = source.indexOf('    // Reuse the profile\'s own context');
+  const end = source.indexOf('  } else if (nativeMode)', start);
+  const seen = {ua:'Forge-owned-UA',platform:'Win32',language:'en-GB',timeZone:'Europe/London',screen:'1920x1080@1'};
+  const page = {evaluate:async()=>seen};
+  const context = {newPage:async()=>page, addInitScript:()=>{throw Error('fingerprint modified');}};
+  const browser = {contexts:()=>[context], newContext:()=>{throw Error('context replaced');}};
+  const run = new Function('browser','fs','path','outdir','note','clip',
+    'return (async()=>{let context,page;'+source.slice(start,end)+';return {context,page};})();');
+  const observed = [];
+  const result = await run(browser,{writeFileSync:(_name,data)=>observed.push(JSON.parse(data))},path,'fixture',()=>{},x=>x);
+  assert.equal(result.context,context);
+  assert.equal(result.page,page);
+  assert.deepEqual(observed,[seen]);
+  await assert.rejects(run({contexts:()=>[]},{},path,'fixture',()=>{},x=>x),/forge_context_missing/);
+});
+
+test("Chrome launch and Forge attachment select the same post-start flow", () => {
+  const source = read('create-account.cjs');
+  const declaration = source.match(/const managedFlow = [^;]+;/)[0];
+  const select = new Function('nativeMode','attachMode',declaration+'return managedFlow;');
+  assert.equal(select(true,false),true);
+  assert.equal(select(false,true),true);
+});
+
 test("inline native challenge snapshots the final image after recognition and before submitting",async()=>{
   const source=read('create-account.cjs'),start=source.indexOf('async function solveCaptcha(');
   const block=source.slice(start,source.indexOf('\n}',start)+2),events=[];
-  const solve=new Function('nativeMode','nativeCaptchaAnswer','fillIfNeeded','clickContinue',block+';return solveCaptcha;')(
+  const solve=new Function('managedFlow','nativeCaptchaAnswer','fillIfNeeded','clickContinue',block+';return solveCaptcha;')(
     true,async()=>{events.push('recognize');return {answer:'Ab3D'};},async()=>events.push('fill'),async()=>events.push('submit'));
   await solve({}, {locator:()=>({})},'fixture',async submit=>{events.push('snapshot');await submit();events.push('wait');});
   assert.deepEqual(events,['recognize','fill','snapshot','submit','wait']);
@@ -30,7 +56,7 @@ test("native routine diagnostics never screenshot, restyle or write files",async
   const source=read('create-account.cjs'),start=source.indexOf('  const shot = async (');
   const block=source.slice(start,source.indexOf('\n  };',start)+5);
   const forbidden=()=>{throw Error('routine diagnostic touched the page');};
-  const shot=new Function('nativeMode','widgetFrame','page','captureEvidence','fs','path','outdir','note','widgetText',block+';return shot;')(
+  const shot=new Function('managedFlow','widgetFrame','page','captureEvidence','fs','path','outdir','note','widgetText',block+';return shot;')(
     true,forbidden,{},forbidden,{writeFileSync:forbidden},path,'fixture',forbidden,forbidden);
   await assert.doesNotReject(shot('normal-step'));
 });
@@ -38,7 +64,7 @@ test("native routine diagnostics never screenshot, restyle or write files",async
 test("optional diagnostic text write failures never abort the flow",async()=>{
   const source=read('create-account.cjs'),start=source.indexOf('  const shot = async (');
   const block=source.slice(start,source.indexOf('\n  };',start)+5),events=[];
-  const shot=new Function('nativeMode','widgetFrame','page','captureEvidence','fs','path','outdir','note','widgetText',block+';return shot;')(
+  const shot=new Function('managedFlow','widgetFrame','page','captureEvidence','fs','path','outdir','note','widgetText',block+';return shot;')(
     false,async()=>null,{},async()=>{},{writeFileSync:()=>{throw Error('disk unavailable');}},path,'fixture',(_kind,event)=>events.push(event),async()=>'fixture');
   await assert.doesNotReject(shot('normal-step'));assert.equal(events[0].at,'diagnostic-unavailable');
 });
@@ -47,7 +73,7 @@ test("native retry verifies unchanged fields without repeating the initial hydra
   const source=read('create-account.cjs'),start=source.indexOf('  const fillForm = async (');
   const block=source.slice(start,source.indexOf('\n  };',start)+5),waits=[],checked=[];
   let changed=false;
-  const deps={noAutofill:async()=>{},ensureEmailAvailable:async()=>{},nativeMode:true,selectIfNeeded:async()=>({selected:changed}),
+  const deps={noAutofill:async()=>{},ensureEmailAvailable:async()=>{},managedFlow:true,selectIfNeeded:async()=>({selected:changed}),
     fillIfNeeded:async()=>({typed:changed}),arg:(_name,fallback)=>fallback,note:()=>{},
     sleep:async ms=>waits.push(ms),ensureField:async(_frame,_selector,_value,label)=>checked.push(label),
     firstName:'Fixture',lastName:'Example',birthYear:'1992',birthMonth:'04',birthDay:'19',
@@ -76,7 +102,7 @@ test("evidence capture masks inputs with a neutral color, including exception ca
 test("native field helpers use blur without tabbing to an adjacent control", async()=>{
   const source=read("create-account.cjs");
   const definition=source.match(/const blurField = [^\n]+/)[0];
-  const blur=new Function("nativeMode",definition+";return blurField;")(true);
+  const blur=new Function("managedFlow",definition+";return blurField;")(true);
   let blurred=false;
   await blur({blur:async()=>{blurred=true;},press:()=>{throw Error("unexpected Tab");}});
   assert.equal(blurred,true);
@@ -84,13 +110,13 @@ test("native field helpers use blur without tabbing to an adjacent control", asy
     const block=source.slice(source.indexOf(`async function ${name}(`));
     assert.match(block.slice(0,block.indexOf("\n}")),/blur: blurField/);
   }
-  assert.match(source,/if \(!nativeMode\) await fr\.locator\('input\[name="captcha"\]'\)\.press\("Tab"\)/);
+  assert.match(source,/if \(!managedFlow\) await fr\.locator\('input\[name="captcha"\]'\)\.press\("Tab"\)/);
 });
 
 test("native birthday completes year before month and day, without touching email",async()=>{
   const source=read("create-account.cjs"),start=source.indexOf("  const fillForm = async (");
   const body=source.slice(start,source.indexOf("\n  };",start)+5),calls=[];
-  const fillForm=new Function("noAutofill","nativeMode","selectIfNeeded","arg","fillIfNeeded","firstName","lastName","birthYear","birthMonth","birthDay",body+";return fillForm;")(
+  const fillForm=new Function("noAutofill","managedFlow","selectIfNeeded","arg","fillIfNeeded","firstName","lastName","birthYear","birthMonth","birthDay",body+";return fillForm;")(
     async()=>{},true,async(_l,_v,label)=>{calls.push(label);if(label==="birth_day")throw Error("birthday-complete");},
     (_n,fallback)=>fallback,async(_l,_v,label)=>{calls.push(label);},"First","Last","1992","07","18");
   await assert.rejects(fillForm({locator:selector=>selector}),/birthday-complete/);
@@ -102,7 +128,7 @@ test("native country failure stops before writing either name", async () => {
   const start=source.indexOf("  const fillForm = async (");
   const body=source.slice(start,source.indexOf("\n  };",start)+5);
   const calls=[];
-  const fillForm=new Function("noAutofill","nativeMode","selectIfNeeded","arg","fillIfNeeded",body+";return fillForm;")(
+  const fillForm=new Function("noAutofill","managedFlow","selectIfNeeded","arg","fillIfNeeded",body+";return fillForm;")(
     async()=>{},true,async(_locator,_value,label)=>{calls.push(label);throw Error("country-not-ready");},
     (_name,fallback)=>fallback,async()=>{throw Error("name must not be written");});
   await assert.rejects(fillForm({locator:selector=>selector}),/country-not-ready/);

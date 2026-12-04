@@ -35,7 +35,7 @@ def evidence(store, task_id, panel_root, review=None):
                  and last.get('evidence') in ('phone_step-code-timeout', 'phone_step-number-unavailable')
                  and last.get('phone_code_submitted') is False)
     if (cfg.get('workbench_task') != task_id or cfg.get('job_id') != row['executor_id']
-            or cfg.get('browser_mode') != 'local' or receipt.get('active')
+            or not pipeline.managed_browser_flow(cfg) or receipt.get('active')
             or receipt.get('account_created') is not False or receipt.get('stage') != 'create'
             or not (legacy_change_form or timed_out or reviewed)
             or any(folder.glob('phone-*-code-*.json')) or (folder / 'browser.json').exists()

@@ -146,12 +146,36 @@ class Store:
                     db.execute('PRAGMA foreign_keys=ON')
             from workbench_forwarding import SCHEMA as FORWARDING_SCHEMA
             db.executescript(FORWARDING_SCHEMA)
+            # Keep historical reservations while allowing a failed source to be
+            # replaced by another mailbox of the same provider.
+            definition = db.execute("SELECT sql FROM sqlite_master WHERE name='forwarding_bindings'").fetchone()[0]
+            constraint = ',\n UNIQUE(account_id,provider,selector)'
+            if constraint in definition:
+                db.execute('PRAGMA foreign_keys=OFF')
+                db.execute('BEGIN IMMEDIATE')
+                try:
+                    definition = db.execute("SELECT sql FROM sqlite_master WHERE name='forwarding_bindings'").fetchone()[0]
+                    if constraint in definition:
+                        db.execute(definition.replace('forwarding_bindings', 'forwarding_bindings_migration', 1).replace(constraint, ''))
+                        db.execute('INSERT INTO forwarding_bindings_migration SELECT * FROM forwarding_bindings')
+                        db.execute('DROP TABLE forwarding_bindings')
+                        db.execute('ALTER TABLE forwarding_bindings_migration RENAME TO forwarding_bindings')
+                        if db.execute('PRAGMA foreign_key_check').fetchone():
+                            raise ValueError('forward_migration_integrity_failed')
+                    db.commit()
+                except BaseException:
+                    db.rollback()
+                    raise
+                finally:
+                    db.execute('PRAGMA foreign_keys=ON')
             from workbench_commerce import SCHEMA as COMMERCE_SCHEMA
             db.executescript(COMMERCE_SCHEMA)
             from workbench_family_auto import SCHEMA as FAMILY_AUTO_SCHEMA
             db.executescript(FAMILY_AUTO_SCHEMA)
             from workbench_billing import SCHEMA as BILLING_SCHEMA
             db.executescript(BILLING_SCHEMA)
+            from workbench_forge import SCHEMA as FORGE_SCHEMA
+            db.executescript(FORGE_SCHEMA)
 
     @contextmanager
     def connection(self):
@@ -198,6 +222,8 @@ class Store:
             if existing:
                 original = db.execute('SELECT snapshot FROM batches WHERE id=?', (existing['id'],)).fetchone()
                 frozen = json.loads(original['snapshot'])
+                if kind == 'forward' and any(snapshot.get('forwarding', {}).get(k, False if k == 'replaceExisting' else '') != frozen.get('forwarding', {}).get(k, False if k == 'replaceExisting' else '') for k in ('provider', 'selector', 'replaceExisting', 'expected')):
+                    raise ValueError('idempotency_conflict')
                 legacy_selections = {'proxyNodeId': frozen['_proxy_request']} if '_proxy_request' in frozen else {}
                 if ('_creationSelections' in snapshot and snapshot['_creationSelections'] != frozen.get('_creationSelections', legacy_selections)
                         or 'forwardAfterActivation' in snapshot and snapshot['forwardAfterActivation'] != frozen.get('forwardAfterActivation', True)):

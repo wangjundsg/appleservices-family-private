@@ -7,7 +7,7 @@ function driver() {
   const source=fs.readFileSync(path.join(__dirname,"create-account.cjs"),"utf8");
   const start=source.indexOf("  // Review A2: this listener"),end=source.indexOf("  // Screenshot helper.",start);
   const page=new EventEmitter();
-  const observer=new Function("page","flow","nativeMode","pendingCaptchaRequests","note","submissionMayHaveLanded",source.slice(start,end)+";return {check:checkCreationFailure,submitted:()=>submissionMayHaveLanded};")(page,flow,false,new Set(),()=>{},false);
+  const observer=new Function("page","flow","managedFlow","pendingCaptchaRequests","note","submissionMayHaveLanded",source.slice(start,end)+";return {check:checkCreationFailure,submitted:()=>submissionMayHaveLanded};")(page,flow,false,new Set(),()=>{},false);
   const request=(endpoint="/account/validate")=>{
     const req={url:()=>"https://fixture.invalid"+endpoint,method:()=>"POST"};page.emit("request",req);return req;
   };

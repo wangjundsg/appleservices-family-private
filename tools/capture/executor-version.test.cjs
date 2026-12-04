@@ -14,11 +14,12 @@ test("actual CLI reports loaded source hashes before reading private inputs", ()
   assert.equal(result.status, 0, result.stderr);
   const version = JSON.parse(result.stdout);
   assert.equal(version.entry, entry);
-  assert.equal(version.automaticResend.forge.email, false);
-  assert.equal(version.automaticResend.forge.phone.maxPerNumber, 1);
-  assert.equal(version.automaticResend.local.afterMs, 180000);
-  assert.equal(version.automaticResend.local.replaceAfterMs, 360000);
-  assert.equal(version.automaticResend.local.maxPerResource, 1);
+  assert.deepEqual(version.sharedFlow, ['local', 'forge']);
+  assert.equal(version.automaticResend.email, true);
+  assert.equal(version.automaticResend.phone, true);
+  assert.equal(version.automaticResend.afterMs, 120000);
+  assert.equal(version.automaticResend.replaceAfterMs, 240000);
+  assert.equal(version.automaticResend.maxPerResource, 1);
   for (const [file, hash] of Object.entries(version.files)) {
     assert.equal(hash, createHash("sha256").update(fs.readFileSync(path.join(__dirname, file))).digest("hex"));
   }

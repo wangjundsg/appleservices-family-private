@@ -28,6 +28,10 @@ func (s *Server) previewFamily(ctx context.Context, input familyPreviewInput) (m
 	for _, row := range rows {
 		regions[row.ID] = row.Region
 	}
+	var unavailable map[string]string
+	if err := s.workbenchCall(ctx, map[string]any{"operation": "family_preview_unavailable"}, &unavailable); err != nil {
+		return nil, err
+	}
 	ids := input.Accounts
 	if input.Automatic {
 		var candidates []struct {
@@ -56,6 +60,8 @@ func (s *Server) previewFamily(ctx context.Context, input familyPreviewInput) (m
 			reason = "account_protected"
 		case !acceptedCheckpointReady(account.Dir, account.AppleID):
 			reason = "account_not_activated"
+		case unavailable[id] != "":
+			reason = unavailable[id]
 		case regions[id] != "US" && regions[id] != "CN":
 			reason = "account_region_requires_verification"
 		case family == nil || stale:

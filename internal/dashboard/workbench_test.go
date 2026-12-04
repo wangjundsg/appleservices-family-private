@@ -131,7 +131,7 @@ func TestWorkbenchProfileFreezesBaselineAndRedactsKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	registration := profile["registration"].(map[string]any)
-	if registration["browser_mode"] != "local" || registration["captcha_solver"] != "yes" || registration["account_country"] != "US" {
+	if registration["browser_mode"] != "forge" || registration["captcha_solver"] != "yes" || registration["account_country"] != "US" {
 		t.Fatal("baseline changed")
 	}
 	backup := profile["backup"].(map[string]any)

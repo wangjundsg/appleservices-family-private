@@ -75,8 +75,8 @@ function executorVersion() {
   return { entry: __filename, node: process.version,
     files: Object.fromEntries(files.map(file => [file,
       createHash("sha256").update(fs.readFileSync(path.join(__dirname, file))).digest("hex")])),
-    automaticResend: {local: {email: true, afterMs: 180000, maxPerResource: 1, replaceAfterMs: 360000},
-      forge: {email: false, phone: {afterMs: 300000, maxPerNumber: 1, replaceAfterMs: 600000}}}, fieldReadback: true, maxFieldCorrections: 1 };
+    automaticResend: {email: true, phone: true, afterMs: 120000, maxPerResource: 1, replaceAfterMs: 240000},
+    sharedFlow: ["local", "forge"], fieldReadback: true, maxFieldCorrections: 1 };
 }
 const executor = executorVersion();
 if (process.argv.includes("--version")) {
@@ -174,6 +174,8 @@ const egressIP = String(arg("egress-ip", ""));
 const cdpPort = String(arg("cdp-port", ""));
 const attachMode = Boolean(cdpPort);
 const nativeMode = flagOn("native-browser");
+// Both supported engines use the same form/verification policy after attachment.
+const managedFlow = nativeMode || attachMode;
 const pageLocale = String(arg("page-locale", ""));
 const browserCheck = flagOn("browser-check");
 
@@ -436,7 +438,7 @@ async function phoneAction(page, labels, name) {
   await oncePhoneAction(name, async () => {
     const frame = await widgetFrame(page);
     if (!frame) throw new Error("phone_widget_missing");
-    const click=locator => mech.clickElement(locator, {mouse: page.mouse, sleep, scroll:nativeMode?scrollField:undefined});
+    const click=locator => mech.clickElement(locator, {mouse: page.mouse, sleep, scroll:managedFlow?scrollField:undefined});
     try { await mech.phoneMenuAction(frame, labels, click); }
     catch(error) {
       if(name!=="replace" || !["phone_help_not_found","phone_action_not_found"].includes(error.message))throw error;
@@ -450,7 +452,7 @@ async function phoneAction(page, labels, name) {
 
 async function replacePhone(page) {
   if (phoneCodeEverSubmitted) throw new Error("phone_submission_requires_readback");
-  if (phoneReplacements >= (nativeMode ? 2 : 1)) return false;
+  if (phoneReplacements >= (managedFlow ? 2 : 1)) return false;
   const file = String(arg("replacement-number-file", ""));
   if (!file) return false;
   // Prove the change-number form exists before requesting a paid resource.
@@ -752,10 +754,10 @@ async function hardRefusal(frame, pageText) {
 // Picking from a real dropdown: click it open, wait like a person reading the
 // list, choose, then let the widget settle before the next field.
 async function selectHuman(locator, value, label = "") {
-  if(nativeMode)await scrollField(locator);
+  if(managedFlow)await scrollField(locator);
   await locator.click({ timeout: 15000 });
   await sleep(300 + Math.floor(Math.random() * 500));
-  await mech.selectByKeyboard(locator, value, nativeMode ? {sleep, stepMs: 100, settleMs: 300} : {});
+  await mech.selectByKeyboard(locator, value, managedFlow ? {sleep, stepMs: 100, settleMs: 300} : {});
   await sleep(250 + Math.floor(Math.random() * 450));
   if (label) note("step", { at: "selection-attempted", field: label, value: String(value) });
 }
@@ -766,7 +768,7 @@ async function selectHuman(locator, value, label = "") {
 // so read the field first and leave it alone when it is already right.
 // A is flow-mechanics.fillField; this wrapper only supplies the typer and the
 // log sink, so the rule itself is unit-tested against a fake locator.
-const blurField = locator => nativeMode ? locator.blur({timeout:5000}) : locator.press("Tab",{timeout:5000});
+const blurField = locator => managedFlow ? locator.blur({timeout:5000}) : locator.press("Tab",{timeout:5000});
 const scrollField = locator => mech.settleInView(locator,{sleep});
 async function fillIfNeeded(locator, value, label = "") {
   return mech.fillField(locator, value, label, { type: typeHuman, log: note, blur: blurField,
@@ -781,7 +783,7 @@ async function selectIfNeeded(locator, value, label = "") {
 async function typeHuman(locator, text, label = "") {
   const value = String(text == null ? "" : text);
   if (!value) return;
-  if(nativeMode)await scrollField(locator);
+  if(managedFlow)await scrollField(locator);
   await locator.click({ timeout: 15000 });
   for (const ch of value) {
     await locator.pressSequentially(ch, { timeout: 5000 });
@@ -796,17 +798,17 @@ async function typeHuman(locator, text, label = "") {
 async function fillDigits(frame, code) {
   const boxes = frame.locator('input[type="tel"]');
   const count = await boxes.count();
-  if(nativeMode && count)await scrollField(boxes.first());
+  if(managedFlow && count)await scrollField(boxes.first());
   note("code-boxes", { count });
   if (count === code.length) {
     for (let i = 0; i < code.length; i += 1) {
       await mech.fillField(boxes.nth(i), code[i], "verification_code", {
         blur: blurField,
-        type: async (locator, value) => {await locator.pressSequentially(value, {timeout:5000}); if(nativeMode)await sleep(100);}});
+        type: async (locator, value) => {await locator.pressSequentially(value, {timeout:5000}); if(managedFlow)await sleep(100);}});
     }
   } else if (count === 1) {
     await mech.fillField(boxes.first(), code, "verification_code", {blur: blurField, type: async (locator,value) => {
-      await locator.pressSequentially(value,{timeout:5000,delay:nativeMode?100:0});}});
+      await locator.pressSequentially(value,{timeout:5000,delay:managedFlow?100:0});}});
   } else throw new Error("verification_input_ambiguous");
   await sleep(800);
 }
@@ -922,7 +924,7 @@ async function nativeCaptchaAnswer(page, fr, tag, timeoutMs = 240000) {
     refresh: async () => {
       if (Date.now() >= deadline) throw Object.assign(new Error("captcha_attempt_deadline"),{state:"unknown",closeReason:"captcha-exhausted"});
       try {
-        return await mech.refreshCaptcha(fr,{check:checkCaptchaService,pending:()=>pendingCaptchaRequests.size>0,click:locator=>mech.clickElement(locator,{mouse:page.mouse,sleep,scroll:nativeMode?scrollField:undefined})});
+        return await mech.refreshCaptcha(fr,{check:checkCaptchaService,pending:()=>pendingCaptchaRequests.size>0,click:locator=>mech.clickElement(locator,{mouse:page.mouse,sleep,scroll:managedFlow?scrollField:undefined})});
       } catch (error) {
         throw Object.assign(error,{state:"unknown",evidence:error.evidence || "captcha_refresh_failed",closeReason:"captcha-exhausted"});
       }
@@ -935,7 +937,7 @@ async function nativeCaptchaAnswer(page, fr, tag, timeoutMs = 240000) {
 // Apple can show the image captcha on any step, including the phone step
 // ("Security Code Error"). Solve it the same way as on the first form.
 async function solveCaptcha(page, fr, tag, submitAndWait) {
-  if (nativeMode) {
+  if (managedFlow) {
     const result = await nativeCaptchaAnswer(page, fr, tag, 180000);
     if (result.advanced) return "advanced";
     await fillIfNeeded(fr.locator('input[name="captcha"]'),result.answer,"captcha");
@@ -1003,7 +1005,7 @@ async function readPhase(page) {
 // submitted (widget still there, form still there, screen unchanged).
 async function clickContinue(page, frame, tag = "") {
   const before = await readPhase(page);
-  const tried = await mech.clickSubmit(frame, { mouse: page.mouse, sleep, log: note, tag, scroll:nativeMode?scrollField:undefined });
+  const tried = await mech.clickSubmit(frame, { mouse: page.mouse, sleep, log: note, tag, scroll:managedFlow?scrollField:undefined });
 
   if (tried.clicked) return { clicked: true, retried: false, via: tried.via };
 
@@ -1052,7 +1054,7 @@ async function clickContinue(page, frame, tag = "") {
     form_visible: after.formVisible,
     same_screen: sameScreen,
   });
-  if (verdict !== "retry" || nativeMode) {
+  if (verdict !== "retry" || managedFlow) {
     const err = new Error(`click timed out and the submission result is unknown (${tag || "continue"})`);
     err.state = "unknown";
     err.evidence = `click-timeout:${tag || "continue"}`;
@@ -1252,7 +1254,8 @@ async function clickContinue(page, frame, tag = "") {
   let page;
   if (attachMode) {
     // Reuse the profile's own context so the window is the one Roxy opened.
-    context = browser.contexts()[0] || (await browser.newContext());
+    context = browser.contexts()[0];
+    if (!context) throw new Error("forge_context_missing");
     page = await context.newPage();
     const observed = await page.evaluate(() => ({
       ua: navigator.userAgent,
@@ -1400,20 +1403,20 @@ async function clickContinue(page, frame, tag = "") {
     throw err;
   }
   page.on("request",req=>{
-    if(nativeMode && /\/account\/validation\/appleid(?:\?|$)/.test(req.url()))pendingEmailValidations.add(req);
-    if(nativeMode && /\/captcha(?:\?|$)/.test(req.url()))pendingCaptchaRequests.add(req);
+    if(managedFlow && /\/account\/validation\/appleid(?:\?|$)/.test(req.url()))pendingEmailValidations.add(req);
+    if(managedFlow && /\/captcha(?:\?|$)/.test(req.url()))pendingCaptchaRequests.add(req);
     if(req.method()==="POST" && ["/account","/account/validate"].includes(new URL(req.url()).pathname)) {
       submissionMayHaveLanded = true;
       creationRequests.set(req,++requestVersion);
     }
-    if(nativeMode && req.method()==="POST" && /^\/account(?:\/|$)/.test(new URL(req.url()).pathname))
+    if(managedFlow && req.method()==="POST" && /^\/account(?:\/|$)/.test(new URL(req.url()).pathname))
       nativePosts.set(req,++nativePostVersion);
   });
   page.on("requestfinished",req=>{pendingCaptchaRequests.delete(req);finishNativePost(req);});
   page.on("requestfailed",req=>{if(pendingCaptchaRequests.delete(req))captchaResponseStatus=599;finishNativePost(req);});
   page.on("response", (res) => {
     const u = res.url();
-    if(nativeMode && /\/captcha(?:\?|$)/.test(u))captchaResponseStatus=res.status();
+    if(managedFlow && /\/captcha(?:\?|$)/.test(u))captchaResponseStatus=res.status();
     const method = res.request().method();
     const path = new URL(u).pathname;
     const creation = method === "POST" && (path === "/account" || path === "/account/validate");
@@ -1482,7 +1485,7 @@ async function clickContinue(page, frame, tag = "") {
     }`;
   const shot = async (name, { maskAuth = true } = {}) => {
     // Routine diagnostics must not paint or resize the user's local Chrome page.
-    if(nativeMode)return;
+    if(managedFlow)return;
     let styleHandle = null;
     try {
     if (maskAuth) {
@@ -1562,7 +1565,7 @@ async function clickContinue(page, frame, tag = "") {
   };
   let emailReplacements = 0;
   async function ensureEmailAvailable(fr) {
-    if(!nativeMode)return;
+    if(!managedFlow)return;
     for(let pass=0;pass<4;pass+=1) {
       const observed=await mech.waitForScreen({deadline:leaseDeadline,timeoutMs:15000,sleep,
         observe:async()=>{
@@ -1584,21 +1587,21 @@ async function clickContinue(page, frame, tag = "") {
   const fillForm = async (fr, recheck = false) => {
     await noAutofill(fr);
     // Country changes may rebuild other fields; settle it before typing names.
-    if (nativeMode) await selectIfNeeded(fr.locator('select[name="countrySelect"]'), String(arg("country", "USA")), "country");
+    if (managedFlow) await selectIfNeeded(fr.locator('select[name="countrySelect"]'), String(arg("country", "USA")), "country");
     // A rejected captcha returns to this same form with everything still in it,
     // so every field is read before it is typed into. The first pass types;
     // every later pass finds the value already there and says so (`field-kept`).
     await fillIfNeeded(fr.locator('input[name="firstName"]'), firstName, "first_name");
     await fillIfNeeded(fr.locator('input[name="lastName"]'), lastName, "last_name");
-    if (!nativeMode) await selectIfNeeded(fr.locator('select[name="countrySelect"]'), String(arg("country", "USA")), "country");
+    if (!managedFlow) await selectIfNeeded(fr.locator('select[name="countrySelect"]'), String(arg("country", "USA")), "country");
     // The birthday is three separate selects whose DOM order on the 2026-11-14
     // build is day, month, year. Index-based selection sent the day value to the
     // month select and stalled for 30s without submitting anything; the stable
     // handle is the data-testid each of them carries.
-    if (nativeMode) await selectIfNeeded(fr.locator('select[data-testid="select-year"]'), birthYear, "birth_year");
+    if (managedFlow) await selectIfNeeded(fr.locator('select[data-testid="select-year"]'), birthYear, "birth_year");
     await selectIfNeeded(fr.locator('select[data-testid="select-month"]'), birthMonth, "birth_month");
     await selectIfNeeded(fr.locator('select[data-testid="select-day"]'), birthDay, "birth_day");
-    if (!nativeMode) await selectIfNeeded(fr.locator('select[data-testid="select-year"]'), birthYear, "birth_year");
+    if (!managedFlow) await selectIfNeeded(fr.locator('select[data-testid="select-year"]'), birthYear, "birth_year");
     note("step", {
       at: "identity",
       first: firstName,
@@ -1615,13 +1618,13 @@ async function clickContinue(page, frame, tag = "") {
     // the number then validates as +1 and the form never submits. Wait it out and
     // re-assert our choice (run-20261113d 2.1). The re-assert is a read-first
     // select too, so a widget that kept the value is simply left alone.
-    if(!nativeMode || !recheck || dialChange?.selected)await sleep(7000);
+    if(!managedFlow || !recheck || dialChange?.selected)await sleep(7000);
     await selectIfNeeded(fr.locator('select[name="phoneCode"]'), phoneCC, "dial_code");
     const phoneChange=await fillIfNeeded(fr.locator('input[name="phoneNumber"]'), phone, "phone_number");
     // The same hydration pass is what let autofill rewrite the address, so the
     // four value-bearing fields are asserted again after it, right before the
     // captcha is solved and the button is pressed.
-    if(!nativeMode || !recheck || phoneChange?.typed)await sleep(1200);
+    if(!managedFlow || !recheck || phoneChange?.typed)await sleep(1200);
     await ensureField(fr, 'input[name="appleId"]', email, "apple_id");
     await ensureField(fr, 'input[name="password"]', password, "password", { secret: true });
     await ensureField(fr, 'input[name="confirmPassword"]', password, "confirm_password", { secret: true });
@@ -1659,13 +1662,13 @@ async function clickContinue(page, frame, tag = "") {
   // 76 solver points. `tracker` counts consecutive repeats and the run stops
   // before paying for a third solve of the same bytes.
   const captchaTracker = new lib.CaptchaTracker();
-  for (let attempt = 1; !submitted && (nativeMode ? Date.now() < leaseDeadline : attempt <= 4); attempt += 1) {
+  for (let attempt = 1; !submitted && (managedFlow ? Date.now() < leaseDeadline : attempt <= 4); attempt += 1) {
     const fr = await widgetFrame(page);
     if (!fr) break;
-    await fillForm(fr, nativeMode && attempt>1);
+    await fillForm(fr, managedFlow && attempt>1);
     await ensureEmailAvailable(fr);
     let answer = "";
-    if (nativeMode) {
+    if (managedFlow) {
       const result = await nativeCaptchaAnswer(page,fr,`create-${attempt}`);
       if (result.advanced) {
         submitted = true;
@@ -1775,17 +1778,17 @@ async function clickContinue(page, frame, tag = "") {
     }
     note("step", { at: "captcha-answer", attempt, accepted: Boolean(answer), length: answer ? answer.length : 0 });
 
-    if(nativeMode)await fillIfNeeded(fr.locator('input[name="captcha"]'),answer,"captcha_inline");
+    if(managedFlow)await fillIfNeeded(fr.locator('input[name="captcha"]'),answer,"captcha_inline");
     else await typeHuman(fr.locator('input[name="captcha"]'), answer, "captcha_inline");
-    if (!nativeMode) await fr.locator('input[name="captcha"]').press("Tab").catch(() => {});
+    if (!managedFlow) await fr.locator('input[name="captcha"]').press("Tab").catch(() => {});
     await sleep(1200);
     submitAttempted = true;
     submissionMayHaveLanded = true;
     emailRequestedAt = Date.now();
-    const beforeSubmit=nativeMode ? await observeNativeScreen() : null;
+    const beforeSubmit=managedFlow ? await observeNativeScreen() : null;
     const beforePostVersion=nativePostVersion;
     await clickContinue(page, fr, `create-submit-${attempt}`);
-    if(nativeMode)await waitNativeTransition(beforeSubmit,beforePostVersion);
+    if(managedFlow)await waitNativeTransition(beforeSubmit,beforePostVersion);
     else await sleep(9000);
     await shot(`01-submit-${attempt}`);
     const stillForm = await (await widgetFrame(page))
@@ -1797,7 +1800,7 @@ async function clickContinue(page, frame, tag = "") {
       // Evidence first: a rejected captcha is the most expensive failure we hit,
       // and without the image, the answer we typed and the page's own complaint
       // there is nothing to learn from afterwards.
-      if(!nativeMode)try {
+      if(!managedFlow)try {
         const errText = (await fr.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ").slice(0, 200);
         fs.writeFileSync(
           path.join(outdir, `captcha-attempt-${attempt}.txt`),
@@ -1828,7 +1831,7 @@ async function clickContinue(page, frame, tag = "") {
       }
       // Apple replaces the image by itself after a rejection; never click
       // "New code" for it. Wait for the replacement, then read again.
-      if(!nativeMode)await sleep(1800 + Math.floor(Math.random() * 900));
+      if(!managedFlow)await sleep(1800 + Math.floor(Math.random() * 900));
       // One answer belongs to one image. Without this the manual channel replays
       // the rejected digits on the next round, because the answer file outlives
       // the attempt that consumed it.
@@ -1851,21 +1854,21 @@ async function clickContinue(page, frame, tag = "") {
       const current = await widgetFrame(page);
       const action = await mech.findAction(current,mech.RESEND_LABELS);
       if (!action.ok) throw new Error("email_resend_not_found");
-      await mech.clickElement(action.locator,{mouse:page.mouse,sleep,scroll:nativeMode?scrollField:undefined});
+      await mech.clickElement(action.locator,{mouse:page.mouse,sleep,scroll:managedFlow?scrollField:undefined});
     });
     note("step",{at:"email-resend",count:1});
     return {asked:true,ok:true,how:"resend-email"};
   }
   async function replaceEmail({onForm=false}={}) {
     const handoff = String(arg("replacement-email-file",""));
-    if (!nativeMode || emailReplacements>=3 || !otpGmailOrderFile || !handoff) return false;
+    if (!managedFlow || emailReplacements>=3 || !otpGmailOrderFile || !handoff) return false;
     const current = await widgetFrame(page);
     if(!onForm) {
       const back = await mech.findAction(current,["后退","返回","後退","返回上一步","Back","Go back"]);
       if (!back.ok) return false;
       const marker=emailReplacements===0 ? "email-replace.json" : `email-replace-${emailReplacements+1}.json`;
       await mech.onceAction(path.join(outdir,marker),async()=>{
-        await mech.clickElement(back.locator,{mouse:page.mouse,sleep,scroll:nativeMode?scrollField:undefined});
+        await mech.clickElement(back.locator,{mouse:page.mouse,sleep,scroll:managedFlow?scrollField:undefined});
       });
     }
     const form = await widgetFrame(page);
@@ -1894,7 +1897,7 @@ async function clickContinue(page, frame, tag = "") {
     return true;
   }
   async function waitForVerification(expected,picker,windowMs) {
-    if (!nativeMode) return picker(windowMs);
+    if (!managedFlow) return picker(windowMs);
     const deadline=Math.min(Date.now()+windowMs,leaseDeadline);
     while(Date.now()<deadline) {
       const text=await widgetText(page);
@@ -1933,10 +1936,10 @@ async function clickContinue(page, frame, tag = "") {
   let closeExtra = {};
   // C: what the email step waited and whether it asked for a resend.
   let emailWindow = null;
-  for (let step = 1; step <= (nativeMode ? 16 : 8); step += 1) {
-    const observed=nativeMode ? await waitNativeScreen() : null;
-    const current = nativeMode ? observed.frame : await widgetFrame(page);
-    const text = (nativeMode ? observed.text : await widgetText(page)).replace(/\s+/g, " ");
+  for (let step = 1; step <= (managedFlow ? 16 : 8); step += 1) {
+    const observed=managedFlow ? await waitNativeScreen() : null;
+    const current = managedFlow ? observed.frame : await widgetFrame(page);
+    const text = (managedFlow ? observed.text : await widgetText(page)).replace(/\s+/g, " ");
     await checkCreationFailure();
     if(observed?.refusal)throw Object.assign(new Error("apple_creation_refused"),{state:"failed",evidence:"hard-reject",closeReason:"hard-reject"});
     if (!current) {
@@ -1964,7 +1967,7 @@ async function clickContinue(page, frame, tag = "") {
         await waitNativeTransition(before,version);
       });
       note("step", { at: "inline-captcha", step, answered: Boolean(answer) });
-      if (nativeMode) step -= 1;
+      if (managedFlow) step -= 1;
       continue;
     }
 
@@ -2001,7 +2004,7 @@ async function clickContinue(page, frame, tag = "") {
         waitCode: (windowMs) => waitForVerification("email_step",emailPicker,windowMs),
         deadline: leaseDeadline,
         log: note,
-        ...(nativeMode ? {firstMs:120000,secondMs:120000,resendEnabled:true,resend:resendEmailCode} : {}),
+        ...(managedFlow ? {firstMs:120000,secondMs:120000,resendEnabled:true,resend:resendEmailCode} : {}),
       });
       if (window.advanced) continue;
       note("step", {
@@ -2018,7 +2021,7 @@ async function clickContinue(page, frame, tag = "") {
         waitCode: ms => waitForVerification("phone_step",windowMs=>waitFor(smsCode,windowMs,"sms-code"),ms),
         deadline: leaseDeadline,
         resend: () => phoneAction(page, mech.PHONE_RESEND_LABELS, "resend"),
-        ...(nativeMode ? {firstMs:120000,secondMs:120000} : {}),
+        ...(managedFlow ? {firstMs:120000,secondMs:120000} : {}),
       });
       if (window.advanced) continue;
       picked = window.picked;
@@ -2031,7 +2034,7 @@ async function clickContinue(page, frame, tag = "") {
       }
     }
     let code = picked && typeof picked === "object" ? String(picked.code || "") : String(picked || "");
-    if (!code && verdict === "email_step" && !nativeMode) {
+    if (!code && verdict === "email_step" && !managedFlow) {
       const late = await lifecycle.retainInput({
         deadline: leaseDeadline,
         notify: () => note("step", { at: verdict, state: "waiting_input", expires_at: new Date(leaseDeadline).toISOString() }),
@@ -2073,7 +2076,7 @@ async function clickContinue(page, frame, tag = "") {
     phoneSubmitted = verdict === "phone_step";
     if (phoneSubmitted) excludedSMS.add(code);
     await checkCreationFailure();
-    const beforeCode=nativeMode ? await observeNativeScreen() : null;
+    const beforeCode=managedFlow ? await observeNativeScreen() : null;
     const beforeCodeVersion=nativePostVersion;
     if (phoneSubmitted) {
       phoneCodeEverSubmitted = true;
@@ -2088,7 +2091,7 @@ async function clickContinue(page, frame, tag = "") {
       await shot(`0${step + 1}-code-filled`, { maskAuth: true });
       await clickContinue(page, current, verdict);
     }
-    if(nativeMode)await waitNativeTransition(beforeCode,beforeCodeVersion);
+    if(managedFlow)await waitNativeTransition(beforeCode,beforeCodeVersion);
     else await sleep(9000);
     await shot(`0${step + 1}-after`, { maskAuth: true });
   }

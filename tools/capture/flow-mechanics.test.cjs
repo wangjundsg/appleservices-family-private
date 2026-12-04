@@ -582,7 +582,7 @@ test("wiring B: the submit is resolved by the shared finder, not by a loose sele
 
 test("wiring C: only the native path enables bounded email resend", () => {
   assert.match(source, /mech\.emailCodeWindow\(/, "the email step has no grace window");
-  assert.match(source, /nativeMode \? \{firstMs:120000,secondMs:120000,resendEnabled:true,resend:resendEmailCode\}/);
+  assert.match(source, /managedFlow \? \{firstMs:120000,secondMs:120000,resendEnabled:true,resend:resendEmailCode\}/);
   // The pickers take the window they are given instead of owning a fixed one.
   assert.match(source, /graphEmailCode\(emailRequestedAt, windowMs\)/);
   const sentAt=source.indexOf('emailRequestedAt = Date.now();',source.indexOf('submissionMayHaveLanded = true;'));

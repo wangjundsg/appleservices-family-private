@@ -55,6 +55,8 @@ def build_manifest(task, seed, mail, phone, settings, panel_root, bridge, keys):
     job_id = seed['executor']
     folder = panel_root / job_id
     registration = task['snapshot']['registration']
+    forge = registration.get('browser_mode') == 'forge'
+    from workbench_forge import runtime_settings
     mail_receipt = mail['receipt']
     return {
         'job_id': job_id, 'workbench_task': task['id'], 'workbench_attempt': task['attempt_id'],
@@ -62,9 +64,11 @@ def build_manifest(task, seed, mail, phone, settings, panel_root, bridge, keys):
         'first': seed['first'], 'last': seed['last'], 'birthday': seed['birthday'],
         'accept_terms': True, 'family': {'role': 'none'}, 'handoff': 'dashboard',
         'panel_bridge': bridge, 'account_country': 'US', 'registration_method': 'browser',
-        'browser_mode': 'local', 'page_locale': registration['page_locale'], 'captcha_solver': 'yes',
+        'browser_mode': 'forge' if forge else 'local',
+        'page_locale': registration['page_locale'], 'captcha_solver': 'yes',
         'yescaptcha_key': seed['captchaKey'], 'otpgmail_key': keys['otpgmail'],
-        'egress_mode': 'local', 'local_browser_proxy': task.get('runtime_proxy', registration['local_browser_proxy']), 'roxy': {},
+        'egress_mode': 'roxy' if forge else 'local', 'local_browser_proxy': task.get('runtime_proxy', registration['local_browser_proxy']),
+        'roxy': runtime_settings(task) if forge else {},
         'workbench_proxy': task.get('runtime_proxy_snapshot', {}), 'workbench_proxy_auth': task.get('runtime_proxy_auth'),
         'otpgmail_order_file': str(folder / 'otpgmail-order.json'),
         'sms': phone_settings(phone, keys[phone['provider']]),
@@ -83,6 +87,9 @@ def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, exe
     bridge = {**bridge, 'url': bridge['url'].split('/api/register/')[0] + '/api/register/' + seed['executor'] + '/handoff'}
     profile = task['snapshot']
     registration = profile['registration']
+    if registration.get('browser_mode') == 'forge':
+        from workbench_forge import preflight
+        preflight(profile)
     if not task.get('runtime_proxy', registration.get('local_browser_proxy')) or not seed.get('captchaKey'):
         raise ResourceError('registration_baseline_not_configured')
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -99,13 +106,20 @@ def run_create(store, task, seed, panel_root, bridge, *, call=provider_call, exe
         # Only a proven pre-submit failure can resume the original registration.
         # Registered accounts always use the separate fresh activation entry.
         manifest['panel_bridge'] = bridge
+        manifest['workbench_attempt'] = task['attempt_id']
         if task.get('runtime_proxy'):
             manifest.update(local_browser_proxy=task['runtime_proxy'], workbench_proxy_auth=task.get('runtime_proxy_auth'), workbench_proxy=task.get('runtime_proxy_snapshot', {}))
+            if manifest.get('browser_mode') == 'forge':
+                from workbench_forge import runtime_settings
+                manifest['roxy'] = runtime_settings(task)
         pipeline.atomic(manifest_path, manifest)
         live_input = pipeline.read(folder / 'input.json')
         live_input['panel_bridge'] = bridge
+        live_input['workbench_attempt'] = task['attempt_id']
         if task.get('runtime_proxy'):
             live_input.update(local_browser_proxy=task['runtime_proxy'], workbench_proxy_auth=task.get('runtime_proxy_auth'), workbench_proxy=task.get('runtime_proxy_snapshot', {}))
+            if manifest.get('browser_mode') == 'forge':
+                live_input['roxy'] = manifest['roxy']
         pipeline.atomic(folder / 'input.json', live_input)
         action = 'resume'
     else:
@@ -296,7 +310,7 @@ def main():
         if not re.fullmatch(r'[a-zA-Z_0-9]{1,100}', reason):
             reason = 'workbench_execution_requires_readback'
         pending = reason in ('phone_order_pending', 'mailbox_order_pending')
-        harmless = reason in ('mailbox_stock_unavailable', 'number_unavailable_after_180_seconds', 'registration_baseline_not_configured', 'proxy_exit_check_failed', 'mihomo_unavailable', 'proxy_core_start_failed', 'proxy_core_start_timeout')
+        harmless = reason in ('mailbox_stock_unavailable', 'number_unavailable_after_180_seconds', 'registration_baseline_not_configured', 'proxy_exit_check_failed', 'mihomo_unavailable', 'proxy_core_start_failed', 'proxy_core_start_timeout', 'forge_unavailable', 'forge_settings_required')
         state = 'waiting' if pending else 'failed' if harmless else 'needs_review'
         store.finish(task['id'], task['attempt_id'], state, 'resources', reason, harmless)
         return 3

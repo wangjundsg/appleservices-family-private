@@ -14,8 +14,7 @@ CREATE TABLE IF NOT EXISTS forwarding_bindings (
  id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id),
  provider TEXT NOT NULL CHECK(provider IN ('domain','outlook')), selector TEXT NOT NULL,
  address TEXT NOT NULL COLLATE NOCASE UNIQUE, source TEXT NOT NULL,
- state TEXT NOT NULL, created_at REAL NOT NULL, confirmed_at REAL,
- UNIQUE(account_id,provider,selector));
+ state TEXT NOT NULL, created_at REAL NOT NULL, confirmed_at REAL);
 CREATE TABLE IF NOT EXISTS forwarding_tasks (
  task_id TEXT PRIMARY KEY REFERENCES tasks(id), binding_id TEXT NOT NULL REFERENCES forwarding_bindings(id));
 CREATE TABLE IF NOT EXISTS forwarding_history (
@@ -75,6 +74,8 @@ def request_source(config, path, body=None):
                 category = ':' + code
         except (ValueError, AttributeError):
             pass
+        if category == ':external_receipt_superseded':
+            raise ValueError('forward_superseded') from None
         raise ValueError('forward_source_http_' + str(error.code) + category) from None
     except (URLError, TimeoutError, OSError):
         raise ValueError('forward_source_unavailable') from None
@@ -109,6 +110,15 @@ def catalog(store, call=request_source):
 
 def start(store, request, call=request_source):
     provider, selector = request.get('provider'), request.get('selector', '')
+    replace = request.get('replaceExisting', False)
+    expected = None
+    if 'expectedOperation' in request or 'expectedAddress' in request:
+        operation = request.get('expectedOperation')
+        if not replace or not isinstance(operation, str) or not re.fullmatch(r'[A-Za-z0-9_.:-]{1,200}', operation):
+            raise ValueError('forward_expected_binding_invalid')
+        expected = {'operation': operation, 'address': address(request.get('expectedAddress'))}
+    if type(replace) is not bool or replace and provider != 'auto':
+        raise ValueError('forward_replacement_invalid')
     if provider not in ('domain', 'outlook', 'auto') or not isinstance(selector, str):
         raise ValueError('forward_source_invalid')
     accounts = request.get('accounts')
@@ -118,7 +128,9 @@ def start(store, request, call=request_source):
         old = db.execute('SELECT id,snapshot FROM batches WHERE request_key=?', (request['requestKey'],)).fetchone()
     if old:
         snapshot = json.loads(old['snapshot'])
-        if snapshot.get('forwarding', {}).get('provider') != provider or snapshot['forwarding'].get('selector') != selector:
+        if (snapshot.get('forwarding', {}).get('provider') != provider or snapshot['forwarding'].get('selector') != selector
+                or snapshot['forwarding'].get('replaceExisting', False) != replace
+                or snapshot['forwarding'].get('expected') != expected):
             raise ValueError('idempotency_conflict')
         return {'id': store.create_batch(request['requestKey'], 'forward', len(accounts), snapshot, accounts)}
     config, items = inventory(store, 'domain' if provider == 'auto' else provider, call)
@@ -129,6 +141,10 @@ def start(store, request, call=request_source):
     # Service credentials, like existing resource snapshots, remain in the private ledger.
     snapshot = {'forwarding': {'provider': provider, 'selector': selector, 'client': config,
                               'receiptClient': client_config(store, 'receipt'), 'businessClient': client_config(store, 'domain')}}
+    if replace:
+        snapshot['forwarding']['replaceExisting'] = True
+    if expected:
+        snapshot['forwarding']['expected'] = expected
     if provider == 'auto':
         if not all(isinstance(item, str) for item in items):
             raise ValueError('forward_source_response_invalid')
@@ -141,11 +157,16 @@ def start(store, request, call=request_source):
             outlook = None
         snapshot['forwarding'].update(domains=domains, clients={'domain': config, 'outlook': outlook})
     with store.transaction() as db:
+        # Another caller may have committed while inventory was being read.
+        if db.execute('SELECT 1 FROM batches WHERE request_key=?', (request['requestKey'],)).fetchone():
+            return {'id': store.create_batch(request['requestKey'], 'forward', len(accounts), snapshot, accounts, _db=db)}
         for account in accounts:
             if not db.execute('SELECT 1 FROM accounts WHERE id=?', (account,)).fetchone():
                 raise ValueError('account_not_found')
             if db.execute("SELECT 1 FROM tasks t JOIN batches b ON b.id=t.batch_id WHERE t.account_id=? AND (t.state IN ('queued','running','waiting') OR (b.kind='forward' AND t.state='needs_review'))", (account,)).fetchone():
                 raise ValueError('forward_account_busy')
+            if replace and db.execute("SELECT 1 FROM tasks t JOIN operations o ON o.task_id=t.id JOIN batches b ON b.id=t.batch_id WHERE t.account_id=? AND b.kind='forward' AND o.state='unknown'", (account,)).fetchone():
+                raise ValueError('forward_previous_write_requires_readback')
         return {'id': store.create_batch(request['requestKey'], 'forward', len(accounts), snapshot, accounts, _db=db)}
 
 
@@ -174,11 +195,13 @@ def outlook_candidates(items, aliases):
 
 def existing_binding(db, task, choice, observed):
     selected = db.execute('SELECT f.* FROM forwarding_bindings f JOIN forwarding_tasks t ON t.binding_id=f.id WHERE t.task_id=?', (task['id'],)).fetchone()
+    if not selected and choice.get('replaceExisting'):
+        return None
     if not selected:
         if choice['provider'] == 'auto':
             selected = db.execute("SELECT * FROM forwarding_bindings WHERE account_id=? ORDER BY CASE state WHEN 'confirmed' THEN 0 WHEN 'reserved' THEN 1 ELSE 2 END,created_at DESC LIMIT 1", (task['account_id'],)).fetchone()
         else:
-            selected = db.execute('SELECT * FROM forwarding_bindings WHERE account_id=? AND provider=? AND selector=?', (task['account_id'], choice['provider'], choice['selector'])).fetchone()
+            selected = db.execute("SELECT * FROM forwarding_bindings WHERE account_id=? AND provider=? AND selector=? ORDER BY CASE state WHEN 'confirmed' THEN 0 WHEN 'reserved' THEN 1 ELSE 2 END,created_at DESC LIMIT 1", (task['account_id'], choice['provider'], choice['selector'])).fetchone()
     if not selected:
         return None
     client = choice['clients'][selected['provider']] if choice['provider'] == 'auto' else choice['client']
@@ -216,12 +239,17 @@ def reserve(store, task_id, aliases, call=request_source, observed=''):
             candidates[('outlook', '')] = []
     if provider in ('domain', 'auto'):
         for domain in choice['domains'] if provider == 'auto' else [selector]:
-            candidates[('domain', domain)] = ['apple' + hashlib.sha256((task['account_id'] + '\0' + domain).encode()).hexdigest()[:24] + '@' + domain]
+            identity = task['account_id'] + ('\0' + task_id if choice.get('replaceExisting') else '')
+            candidates[('domain', domain)] = ['apple' + hashlib.sha256((identity + '\0' + domain).encode()).hexdigest()[:24] + '@' + domain]
     with store.transaction() as db:
         selected = existing_binding(db, task, choice, observed)
         if selected:
             return selected
         occupied = {r[0] for r in db.execute('SELECT address FROM forwarding_bindings')}
+        if choice.get('expected'):
+            occupied.add(choice['expected']['address'])
+        if choice.get('replaceExisting') and observed:
+            occupied.add(address(observed))
         available = {key: next((a for a in values if a not in occupied), None) for key, values in candidates.items()}
         available = {key: value for key, value in available.items() if value}
         if not available:
@@ -399,10 +427,34 @@ def readback_binding(store, task_id, workspace_id):
             'operation': task_id, 'provider': binding['provider'], 'address': binding['address']}
 
 
+def check_expected(store, task_id, observed, call=request_source):
+    frozen = source_for_task(store, task_id)
+    expected = frozen.get('expected')
+    if not expected:
+        return {'ok': True}
+    remote_id = resource_mapping(store, task_id, call)
+    result = call(frozen['receiptClient'], '/api/v1/accounts/' + remote_id + '/receipt')
+    data = result.get('data', {}) if isinstance(result, dict) else {}
+    current = data.get('receipt', {})
+    if result.get('success') is not True or not isinstance(current, dict):
+        raise ValueError('forward_expected_readback_unavailable')
+    binding = task_binding(store, task_id)
+    if current.get('operation') == task_id:
+        if current.get('address', '').lower() != binding['address'] or current.get('provider') != binding['provider']:
+            raise ValueError('forward_superseded')
+        # A replay of this exact task resumes preparation or confirms its write.
+        if observed.lower() not in (expected['address'], binding['address']):
+            raise ValueError('forward_superseded')
+    elif (not data.get('configured') or current.get('operation') != expected['operation']
+          or current.get('address', '').lower() != expected['address'] or observed.lower() != expected['address']):
+        raise ValueError('forward_superseded')
+    return {'ok': True}
+
+
 def dispatch(store, request):
     operation = request['operation']
     if operation in ('forward_reserve', 'forward_provision', 'forward_code', 'forward_confirm',
-                     'forward_receipt_prepare', 'forward_receipt_commit', 'forward_intent', 'forward_observed'):
+                     'forward_receipt_prepare', 'forward_receipt_commit', 'forward_intent', 'forward_observed', 'forward_expected'):
         with store.connection() as db:
             current = db.execute("SELECT 1 FROM tasks t JOIN attempts a ON a.task_id=t.id WHERE t.id=? AND t.state='running' AND a.id=? AND a.state='running'", (request['id'], request.get('attempt'))).fetchone()
         if not current:
@@ -417,6 +469,12 @@ def dispatch(store, request):
         return {'busy': bool(row)}
     if operation == 'forward_start':
         return start(store, request)
+    if operation == 'forward_queue':
+        result = start(store, dict(requestKey=request['requestKey'], accounts=[request['account']],
+                                  provider='auto', replaceExisting=True, expectedOperation=request['expectedOperation'], expectedAddress=request['expectedAddress']))
+        with store.connection() as db:
+            task = db.execute('SELECT id FROM tasks WHERE batch_id=? AND account_id=?', (result['id'], request['account'])).fetchone()
+        return {'task': task['id'], 'batch': result['id']}
     if operation == 'forward_reserve':
         return reserve(store, request['id'], request['aliases'], observed=request.get('observed', ''))
     if operation == 'forward_provision':
@@ -429,6 +487,8 @@ def dispatch(store, request):
         return confirm(store, request['id'], request['observed'], request.get('previous', ''))
     if operation == 'forward_readback_binding':
         return readback_binding(store, request['id'], request['account'])
+    if operation == 'forward_expected':
+        return check_expected(store, request['id'], request.get('observed', ''))
     if operation in ('forward_receipt_prepare', 'forward_receipt_commit'):
         binding = task_binding(store, request['id'])
         remote_id = resource_mapping(store, request['id'], request_source)
@@ -436,10 +496,14 @@ def dispatch(store, request):
         frozen = source_for_task(store, request['id'])
         client = frozen['receiptClient']
         body = {'operation': request['id'], 'provider': binding['provider'], 'address': binding['address'], 'commit': commit}
+        if not commit and frozen.get('expected'):
+            check_expected(store, request['id'], request.get('previous', ''))
+            body.update(expected_operation=frozen['expected']['operation'], expected_address=frozen['expected']['address'])
         result = request_source(client, '/api/v1/accounts/' + remote_id + '/receipt', body)
         if not result.get('success'):
             raise ValueError('forward_receipt_bridge_unconfirmed')
-        result = request_source(frozen['businessClient'], '/api/forwarding/binding', {**body, 'account_id': remote_id})
+        business_body = {k: v for k, v in body.items() if k not in ('expected_operation', 'expected_address')}
+        result = request_source(frozen['businessClient'], '/api/forwarding/binding', {**business_body, 'account_id': remote_id})
         if not result.get('ok'):
             raise ValueError('forward_business_binding_unconfirmed')
         return {'ok': True}

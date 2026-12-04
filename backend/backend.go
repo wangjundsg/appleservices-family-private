@@ -32,6 +32,12 @@ func (b *Backend) ReadForwarding(ctx context.Context, workspace, operation strin
 	return b.server.ReadForwarding(ctx, workspace, operation)
 }
 
+// QueueForwarding queues an explicit automatic replacement after the host has
+// verified a failed binding. requestKey identifies that failed binding operation.
+func (b *Backend) QueueForwarding(ctx context.Context, workspaceID, requestKey, expectedOperation, expectedAddress string) (string, error) {
+	return b.server.QueueForwarding(ctx, workspaceID, requestKey, expectedOperation, expectedAddress)
+}
+
 func (b *Backend) ReadyAccounts(ctx context.Context) ([]DeviceAccount, error) {
 	return b.server.ReadyAccounts(ctx)
 }

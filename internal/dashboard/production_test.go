@@ -124,6 +124,20 @@ func TestProductionFamilyPreviewAndCapabilitiesAreReadOnly(t *testing.T) {
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"concurrencyMax":4`) {
 		t.Fatal("capability missing")
 	}
+	if err := s.initializeWorkbench(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.workbenchCall(ctx, map[string]any{"operation": "create_batch", "kind": "verify", "count": 1, "requestKey": "preview-busy-fixture", "accounts": []string{a.ID}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	result, err = s.previewFamily(ctx, familyPreviewInput{Accounts: []string{a.ID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items = result["items"].([]map[string]any)
+	if items[0]["eligible"] != false || items[0]["reason"] != "account_task_active" {
+		t.Fatal("busy account presented as family eligible")
+	}
 }
 
 func TestProductionCreationHTTPFreezesSelections(t *testing.T) {

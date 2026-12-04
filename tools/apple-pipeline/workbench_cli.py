@@ -15,10 +15,14 @@ def validate_profile(profile):
     concurrency = profile.get('concurrency', 1)
     if type(concurrency) is not int or not 1 <= concurrency <= 4:
         raise ValueError('invalid_concurrency')
-    if (registration.get('browser_mode') != 'local' or registration.get('account_country') != 'US'
-            or registration.get('captcha_solver') != 'yes' or registration.get('egress_mode') != 'local'
+    mode = registration.get('browser_mode')
+    if (mode not in ('local', 'forge') or registration.get('account_country') != 'US'
+            or registration.get('captcha_solver') != 'yes' or registration.get('egress_mode') != ('roxy' if mode == 'forge' else 'local')
             or registration.get('page_locale') not in ('en-US', 'zh-CN')):
         raise ValueError('registration_baseline_required')
+    if 'forge' in profile or mode == 'forge':
+        from workbench_forge import settings
+        profile['forge'] = settings(profile.get('forge', {}))
     countries = profile.get('phoneCountries', [])
     if not isinstance(countries, list) or len(countries) > 250:
         raise ValueError('invalid_country_queue')
@@ -52,6 +56,7 @@ def public_profile(profile):
     return {k: profile.get(k) for k in ('version', 'registration', 'phoneCountries', 'mailWarehouses', 'backup')} | {
         'concurrency': profile.get('concurrency', 1),
         'proxy': profile.get('proxy') or {},
+        'forge': {k: v for k, v in profile.get('forge', {}).items() if k != 'token'} | {'tokenConfigured': bool(profile.get('forge', {}).get('token'))},
         'resources': {'credentialFile': resources.get('credentialFile', ''),
                       'heroConfigured': bool(resources.get('heroKey')),
                       'captchaConfigured': bool(resources.get('captchaKey')),
@@ -67,6 +72,12 @@ def dispatch(store, request):
             if row is None:
                 raise ValueError('account_not_found')
             return dict(row)
+
+    if operation == 'family_preview_unavailable':
+        with store.connection() as db:
+            unavailable = {r[0]: 'account_task_active' for r in db.execute("SELECT DISTINCT account_id FROM tasks WHERE account_id IS NOT NULL AND state IN ('queued','running','waiting')")}
+            unavailable.update({r[0]: 'family_existing_reservation' for r in db.execute('SELECT account_id FROM family_members')})
+        return unavailable
 
     if operation.startswith('forward_'):
         from workbench_forwarding import dispatch as forward_dispatch
@@ -202,6 +213,13 @@ def dispatch(store, request):
             _, key = resolve_captcha({'captcha_solver': 'yes', 'yescaptcha_key': resources.get('captchaKey')})
             resources['captchaKey'] = key
             store.save_profile(validate_profile(request['profile']))
+        elif 'forge' not in store.profile() and request['profile'].get('forge'):
+            # Add the existing engine's settings without rewriting saved defaults
+            # or the immutable snapshots of earlier batches.
+            from workbench_forge import settings
+            profile = store.profile()
+            profile['forge'] = settings(request['profile']['forge'])
+            store.save_profile(profile)
         return public_profile(store.profile())
     if operation == 'profile':
         return public_profile(store.profile())
@@ -215,11 +233,16 @@ def dispatch(store, request):
             if not resources.get(key) and prior.get('resources', {}).get(key):
                 resources[key] = prior['resources'][key]
         profile['resources'] = resources
+        forge = {**prior.get('forge', {}), **profile.get('forge', {})}
+        if not forge.get('token') and prior.get('forge', {}).get('token'):
+            forge['token'] = prior['forge']['token']
+        if forge:
+            profile['forge'] = forge
         profile['handoff'] = prior.get('handoff', {})
         store.save_profile(validate_profile(profile))
         return public_profile(store.profile())
     if operation == 'create_batch':
-        selections = {k: request[k] for k in ('concurrency', 'phoneCountries', 'mailWarehouses', 'proxyNodeId') if k in request}
+        selections = {k: request[k] for k in ('concurrency', 'phoneCountries', 'mailWarehouses', 'proxyNodeId', 'browserMode') if k in request}
         if selections and request['kind'] not in ('create', 'proxy_check'):
             raise ValueError('creation_selection_only')
         if request['kind'] == 'proxy_check' and set(selections) - {'proxyNodeId'}:
@@ -243,6 +266,9 @@ def dispatch(store, request):
         if profile is None:
             raise ValueError('profile_required')
         profile['_creationSelections'] = selections
+        if 'browserMode' in selections:
+            profile['registration']['browser_mode'] = selections['browserMode']
+            profile['registration']['egress_mode'] = 'roxy' if selections['browserMode'] == 'forge' else 'local'
         for key in ('concurrency', 'phoneCountries', 'mailWarehouses'):
             if key in selections:
                 profile[key] = selections[key]
@@ -255,6 +281,9 @@ def dispatch(store, request):
         if request['kind'] == 'create' and not profile.get('resources', {}).get('captchaKey'):
             raise ValueError('captcha_profile_required')
         if request['kind'] == 'create':
+            if profile['registration'].get('browser_mode', 'local') == 'forge':
+                from workbench_forge import settings
+                profile['forge'] = settings(profile.get('forge', {}), required=True)
             # Freeze resolved credentials too: a file path or environment lookup
             # could otherwise switch provider accounts while a batch is queued.
             resources = profile['resources']

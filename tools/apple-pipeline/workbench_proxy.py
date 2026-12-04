@@ -11,6 +11,7 @@ import socket
 import subprocess
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 from workbench_store import encode, identifier
 
@@ -121,10 +122,21 @@ def observe_exit(proxy):
 @contextmanager
 def task_proxy(store, task, *, observe=observe_exit, popen=subprocess.Popen):
     selected = task['snapshot'].get('proxyNode')
+    forge = task['snapshot']['registration'].get('browser_mode') == 'forge'
+    node_id = selected['id'] if selected else None
+    if forge and not selected:
+        value = task['snapshot']['registration'].get('local_browser_proxy', '')
+        from pipeline import local_browser_proxy
+        local_browser_proxy({'browser_mode': 'local', 'egress_mode': 'local', 'local_browser_proxy': value})
+        upstream = urlsplit(value)
+        node = {'name': '本机 Clash', 'type': 'socks5' if upstream.scheme == 'socks5' else 'http',
+                'server': upstream.hostname, 'port': upstream.port}
+        if upstream.scheme == 'https':
+            node['tls'] = True
+        selected = {'id': None, 'name': '本机 Clash', 'configuration': node}
     process = None
     directory = None
     leased = False
-    node_id = selected['id'] if selected else None
     snapshot = {'nodeId': node_id, 'name': selected['name'] if selected else '本机 Clash',
                 'configuration': selected['configuration'] if selected else None}
     proxy = task['snapshot']['registration']['local_browser_proxy']
@@ -149,7 +161,7 @@ def task_proxy(store, task, *, observe=observe_exit, popen=subprocess.Popen):
                 password = identifier('lease')
                 auth = {'username': 'workbench', 'password': password}
                 config.write_text(encode(mihomo_config(selected['configuration'], port, password)), encoding='utf-8')
-                proxy = 'http://workbench:' + password + '@127.0.0.1:' + str(port)
+                proxy = ('socks5h' if forge else 'http') + '://workbench:' + password + '@127.0.0.1:' + str(port)
             process = popen([core, '-d', directory.name, '-f', str(config)],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -182,7 +194,7 @@ def task_proxy(store, task, *, observe=observe_exit, popen=subprocess.Popen):
         with store.transaction() as db:
             db.execute('UPDATE proxy_leases SET snapshot=? WHERE task_id=?', (encode(snapshot), task['id']))
         store.maintenance('proxy:' + (node_id or 'local'), {'ok': True, 'exit': observed, 'at': time.time()})
-        public_proxy = 'http://127.0.0.1:' + str(port) if selected else proxy
+        public_proxy = ('socks5' if forge else 'http') + '://127.0.0.1:' + str(port) if selected else proxy
         yield public_proxy, snapshot, auth
     except Exception as error:
         known = str(error) if str(error).startswith(('proxy_', 'mihomo_')) else 'proxy_check_failed'

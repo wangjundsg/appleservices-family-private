@@ -69,6 +69,9 @@ def pid_alive(pid):
 def require_workers_stopped(store):
     with store.connection() as db:
         leases = db.execute('SELECT snapshot FROM proxy_leases WHERE released_at IS NULL').fetchall()
+        if (db.execute("SELECT 1 FROM forge_leases WHERE state!='released'").fetchone()
+                or db.execute("SELECT 1 FROM operations WHERE step LIKE 'forge-create:%' AND state='unknown'").fetchone()):
+            raise ValueError('forge_cleanup_required_before_restore')
         accounts = db.execute('SELECT device_dir FROM accounts').fetchall()
     for lease in leases:
         if pid_alive(json.loads(lease['snapshot']).get('pid')):

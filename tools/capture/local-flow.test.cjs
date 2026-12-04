@@ -68,7 +68,7 @@ test("inline mailbox rejection replaces on the current form before CAPTCHA and w
   const fr={locator:selector=>selector==='body'?{innerText:async()=>text}:{
     isVisible:async()=>true,inputValue:async()=>value,press:async()=>{events.push("blur");pending=true;}
   }};
-  const ctx=vm.createContext({email:value,nativeMode:true,leaseDeadline:Infinity,flow,
+  const ctx=vm.createContext({email:value,managedFlow:true,leaseDeadline:Infinity,flow,
     pendingEmailValidations:{get size(){return pending?1:0;}},
     mech:{...mech,waitForScreen:opts=>mech.waitForScreen({...opts,sleep:async()=>{if(pending && value==="new@example.test")text="";pending=false;}})},
     sleep:async()=>{},note:()=>{},blurField:async field=>field.press("Tab"),
@@ -100,7 +100,7 @@ test("inline replacement reuses the mailbox handoff without Back, submission, or
   const helper=source.slice(start,source.indexOf("  async function waitForVerification",start));
   const outdir=path.resolve("fixture-existing-job"),order=path.join(outdir,"replacement-otpgmail-order.json");
   const events=[];
-  const ctx=vm.createContext({nativeMode:true,emailReplacements:0,email:"old@gmail.com",otpGmailOrderFile:"old-order.json",
+  const ctx=vm.createContext({managedFlow:true,emailReplacements:0,email:"old@gmail.com",otpGmailOrderFile:"old-order.json",
     usedEmailMessages:["old-message"],outdir,path,page:{},arg:()=>"handoff.json",
     widgetFrame:async()=>({locator:()=>({waitFor:async()=>{},count:async()=>1})}),
     mech:{findAction:async()=>{throw Error("must not go Back from editable form");}},
@@ -137,7 +137,7 @@ test("phone replacement consumes two distinct rounds and ignores stale handoffs"
   const source=fs.readFileSync(require.resolve("./create-account.cjs"),"utf8");
   const helper=source.slice(source.indexOf("async function replacePhone(page)"),source.indexOf("async function waitFor(producer"));
   const events=[];
-  const ctx=vm.createContext({phoneCodeEverSubmitted:false,phoneReplacements:0,nativeMode:true,activation:"1000",phone:"912345670",phoneCC:"PT",
+  const ctx=vm.createContext({phoneCodeEverSubmitted:false,phoneReplacements:0,managedFlow:true,activation:"1000",phone:"912345670",phoneCC:"PT",
     leaseDeadline:Date.now()+3600000,heroKey:"fixture",excludedSMS:new Set(),SMS_API_BASE:"fixture-api",
     arg:()=>"handoff.json",phoneAction:async()=>{},widgetFrame:async()=>({locator:()=>({waitFor:async()=>{}})}),
     mech:{PHONE_REPLACE_LABELS:[]},note:(_kind,e)=>{if(e.state)events.push(e.replacement);},
@@ -164,7 +164,7 @@ test('native CAPTCHA wrong answers can pass four submissions but expiry still st
   const helper=source.slice(start,source.indexOf('  await submitCreateForm();',start));
   let submits=0;
   const frame={locator:()=>({count:async()=>submits<6?1:0})};
-  const ctx=vm.createContext({path,awaitCaptcha:'',nativeMode:true,leaseDeadline:Date.now()+10000,
+  const ctx=vm.createContext({path,awaitCaptcha:'',managedFlow:true,leaseDeadline:Date.now()+10000,
     lib:{CaptchaTracker:class{}},widgetFrame:async()=>frame,fillForm:async()=>{},ensureEmailAvailable:async()=>{},
     nativeCaptchaAnswer:async()=>({answer:'ABCDE'}),fillIfNeeded:async()=>{},sleep:async()=>{},
     observeNativeScreen:async()=>({}),nativePostVersion:0,clickContinue:async()=>{submits++;},
@@ -193,7 +193,7 @@ test('phone polling checks the displayed rejection before reading or waiting for
   const source=fs.readFileSync(require.resolve('./create-account.cjs'),'utf8');
   const start=source.indexOf('  async function waitForVerification(');
   const helper=source.slice(start,source.indexOf('  // A person does not land',start));
-  const ctx=vm.createContext({nativeMode:true,leaseDeadline:Date.now()+120000,flow,email:'fixture@example.test',phone:'15550100100',page:{url:()=>''},widgetText:async()=>"Verify Phone Number Verification codes can’t be sent to this phone number at this time. Please try again later."});
+  const ctx=vm.createContext({managedFlow:true,leaseDeadline:Date.now()+120000,flow,email:'fixture@example.test',phone:'15550100100',page:{url:()=>''},widgetText:async()=>"Verify Phone Number Verification codes can’t be sent to this phone number at this time. Please try again later."});
   vm.runInContext(helper+'globalThis.wait=waitForVerification',ctx);
   const result=await ctx.wait('phone_step',async()=>{throw Error('must not poll provider');},120000);
   assert.equal(result.unavailable,true);
@@ -206,7 +206,7 @@ test('only a proven missing change-number option permits Go Back; unknown clicks
   const source=fs.readFileSync(require.resolve('./create-account.cjs'),'utf8');
   const helper=source.slice(source.indexOf('async function phoneAction('),source.indexOf('async function replacePhone('));
   const clicks=[];let error='phone_action_not_found';
-  const ctx=vm.createContext({oncePhoneAction:async(_n,fn)=>fn(),widgetFrame:async()=>({}),nativeMode:true,scrollField:()=>{},sleep:async()=>{},page:{mouse:{}},
+  const ctx=vm.createContext({oncePhoneAction:async(_n,fn)=>fn(),widgetFrame:async()=>({}),managedFlow:true,scrollField:()=>{},sleep:async()=>{},page:{mouse:{}},
     mech:{phoneMenuAction:async()=>{throw Error(error);},findAction:async()=>({ok:true,locator:'back'}),clickElement:async locator=>clicks.push(locator)}});
   vm.runInContext(helper+'globalThis.action=phoneAction',ctx);
   await ctx.action(ctx.page,[],'replace');assert.deepEqual(clicks,['back']);

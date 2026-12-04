@@ -147,6 +147,12 @@ def account_country(cfg):
     return COUNTRIES[country]
 
 
+def managed_browser_flow(cfg):
+    return (cfg.get("browser_mode") == "local" or
+            cfg.get("browser_mode", "forge") == "forge" and
+            (cfg.get("registration_method") or cfg.get("registrationMethod") or "browser") == "browser")
+
+
 def local_browser_proxy(cfg):
     if cfg.get("browser_mode", "forge") not in {"forge", "local"}:
         raise PipelineError("invalid_browser_mode", "usage")
@@ -337,7 +343,7 @@ class Job:
         if _solver_key: env["YESCAPTCHA_KEY"] = _solver_key
         if self.cfg.get("otpgmail_key"):
             env["APPLESERVICES_OTPGMAIL_KEY"] = self.cfg["otpgmail_key"]
-        if self.cfg.get("browser_mode") == "local":
+        if managed_browser_flow(self.cfg):
             env["YESCAPTCHA_API_BASE"] = "https://cn.yescaptcha.com"
         for key in list(env):
             if key.upper() in {"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"}: env.pop(key)
@@ -378,6 +384,12 @@ class Job:
         resource = self.folder / "browser.json"
         if not resource.exists(): return
         identity = read(resource)["dirId"]
+        managed = bool(self.cfg.get('workbench_task'))
+        if managed:
+            from workbench_forge import owns, released
+            if not owns(self, identity):
+                self.update(cleanup_pending=True)
+                return
         try: self.forge("close", dirId=identity)
         except PipelineError: pass
         for attempt in range(5):
@@ -385,6 +397,8 @@ class Job:
                 result = self.forge("delete", dirIds=[identity])
                 if identity not in result.get("deleted", []):
                     raise PipelineError("browser_delete_unconfirmed")
+                if managed:
+                    released(self, identity)
                 resource.unlink()
                 self.update(cleanup_pending=False)
                 return
@@ -405,7 +419,7 @@ class Job:
             if not acquisition:
                 acquisition = hashlib.sha256(f"{self.cfg['job_id']}:{time.time_ns()}".encode()).hexdigest()[:32]
                 self.update(acquisition_id=acquisition, reason="number_purchase_pending")
-            policy = {**sms, "acquisition_id": acquisition, "max_numbers": 4 if self.cfg.get("browser_mode") == "local" else 2}
+            policy = {**sms, "acquisition_id": acquisition, "max_numbers": 4 if managed_browser_flow(self.cfg) else 2}
             try: purchased = self.supply().purchase(self.cfg["job_id"], sms["phonecc"], policy, self.allow_purchase)
             except SupplyError as e: raise PipelineError(str(e), "needs_review") from None
             self.cfg["sms"] = {**sms, **purchased}
@@ -451,7 +465,7 @@ class Job:
         self.update(stage="create", status="queued", reason="mailbox_ready", mailbox_acquired=True)
 
     def replacement_folder(self, kind, index):
-        limit = 3 if self.cfg.get("browser_mode") == "local" else 1
+        limit = 3 if managed_browser_flow(self.cfg) else 1
         if type(index) is not int or not 1 <= index <= limit:
             raise PipelineError("replacement_limit", "needs_review")
         completed = self.status.get(kind + "_replacements", 0)
@@ -495,7 +509,7 @@ class Job:
                        "acquisition_id": secrets.token_hex(16)}
             atomic(intent, request)
         policy = {**sms, "acquisition_id": request["acquisition_id"],
-                  "max_numbers": 4 if self.cfg.get("browser_mode") == "local" else 2}
+                  "max_numbers": 4 if managed_browser_flow(self.cfg) else 2}
         try:
             purchased = self.supply().purchase(self.cfg["job_id"], sms["phonecc"], policy, self.allow_purchase)
         except SupplyError as e:
@@ -511,7 +525,7 @@ class Job:
         atomic(self.folder / "replacement-number.json", result)
 
     def replace_email(self, index=1, is_live=None):
-        if self.cfg.get("browser_mode") != "local" or not self.cfg.get("otpgmail_order_file") or not (self.allow_purchase or self.resource_replacer):
+        if not managed_browser_flow(self.cfg) or not self.cfg.get("otpgmail_order_file") or not (self.allow_purchase or self.resource_replacer):
             raise PipelineError("replacement_email_requires_input", "waiting_input")
         folder = self.replacement_folder("email", index)
         handoff = folder / "replacement-email.json"
@@ -704,7 +718,7 @@ class Job:
                             try: event = json.loads(line)
                             except ValueError: continue
                             state = event.get("state")
-                            if self.cfg.get("browser_mode") == "local" and self.status["stage"] == "create" and state in {"email_step", "phone_step", "form_advanced"}:
+                            if managed_browser_flow(self.cfg) and self.status["stage"] == "create" and state in {"email_step", "phone_step", "form_advanced"}:
                                 self.update(status="running",reason={"email_step":"awaiting_email","phone_step":"awaiting_sms","form_advanced":"form_running"}[state])
                             if state == "replacement_email_required":
                                 if code_mode or self.method != "browser":
@@ -762,9 +776,14 @@ class Job:
         self.update(reason="browser_create_pending")
         proxy = {} if local_proxy is not None or self.cfg.get("egress_mode") == "direct" else {"proxyInfo": roxy["proxyInfo"]}
         if local_proxy is None:
+            if self.cfg.get('workbench_task'):
+                from workbench_forge import begin_create, created
+                begin_create(self)
             resource = self.forge("create", projectId=roxy["projectId"], windowName="apple-" + self.cfg["job_id"],
                                   os="Windows", locale=roxy["locale"], timeZone=roxy["timeZone"], **proxy)
             if not resource.get("dirId"): raise PipelineError("browser_identity_missing")
+            if self.cfg.get('workbench_task'):
+                created(self, resource['dirId'])
             atomic(self.folder / "browser.json", {"dirId": resource["dirId"]})
         try:
             browser_input = {"native-browser": True, "headed": True, "proxy": local_proxy}
@@ -779,6 +798,9 @@ class Job:
                 port = opened.get("debuggingPort") or str(opened.get("debuggerAddress", "")).rsplit(":", 1)[-1]
                 if not str(port).isdigit() or not 0 < int(port) < 65536:
                     raise PipelineError("browser_port_missing")
+                if self.cfg.get('workbench_task'):
+                    from workbench_forge import opened as record_opened
+                    record_opened(self, resource['dirId'], int(port))
                 browser_input = {"cdp-port": str(port), "expected-locale": roxy["locale"],
                                  "expected-timezone": roxy["timeZone"],
                                  "expected-egress-country": self.cfg.get("account_country", "US")}
@@ -803,7 +825,7 @@ class Job:
             else: inp["await-email-code"] = self.cfg["email_code_file"]
             if resolve_captcha(self.cfg)[0] == "yes":
                 inp["captcha-cmd"] = json.dumps(["python", "tools/captcha/solver.py", "--provider", "yes", "--skip-local"])
-                if local_proxy is not None:
+                if managed_browser_flow(self.cfg):
                     inp["captcha-remote-only"] = True
             atomic(self.folder / "create-input.json", inp)
             if local_proxy is None:
@@ -816,7 +838,7 @@ class Job:
             evidence = outcome.get("evidence", "")
             rejected = code == 1 and bool(re.fullmatch(r"hard-reject(?::\d+)?", evidence))
             self.update(create_exit_code=code, creation_rejected=rejected)
-            if (self.cfg.get('browser_mode') == 'local' and code != 0 and outcome.get('state') == 'waiting_input' and outcome.get('phone_code_submitted') is False
+            if (managed_browser_flow(self.cfg) and code != 0 and outcome.get('state') == 'waiting_input' and outcome.get('phone_code_submitted') is False
                     and evidence in ('email_step-code-timeout', 'phone_step-code-timeout', 'phone_step-number-unavailable')):
                 self.update(verification_unfinished=True)
                 raise PipelineError({'email_step-code-timeout':'registration_email_code_timeout',
@@ -828,10 +850,10 @@ class Job:
                 self.update(registration_started=False)
                 if evidence in {"page_load_timeout", "page_load_failed"}:
                     raise PipelineError("registration_page_load_failed", "failed")
-            if self.cfg.get("browser_mode") == "local" and code != 0 and re.fullmatch(r"field_mismatch:[a-z_]+|email_field_mismatch", (outcome or {}).get("evidence", "")):
+            if managed_browser_flow(self.cfg) and code != 0 and re.fullmatch(r"field_mismatch:[a-z_]+|email_field_mismatch", (outcome or {}).get("evidence", "")):
                 self.update(create_exit_code=code, creation_rejected=False)
                 raise PipelineError("registration_field_mismatch", "needs_review")
-            if self.cfg.get("browser_mode") == "local" and code != 0 and re.fullmatch(r"captcha_[a-z_]+", (outcome or {}).get("evidence", "")):
+            if managed_browser_flow(self.cfg) and code != 0 and re.fullmatch(r"captcha_[a-z_]+", (outcome or {}).get("evidence", "")):
                 self.update(create_exit_code=code, creation_rejected=False)
                 raise PipelineError("registration_captcha_unresolved", "needs_review")
             if code == 2:
@@ -859,7 +881,7 @@ class Job:
             except PipelineError as error:
                 # A local creator exit is never permission to open another form.
                 safe = error.reason == "number_cannot_receive_followup" or (
-                    self.cfg.get("browser_mode") != "local" and error.reason == "registration_rejected" and self.status.get("creation_rejected"))
+                    not managed_browser_flow(self.cfg) and error.reason == "registration_rejected" and self.status.get("creation_rejected"))
                 if not self.cfg["sms"].get("auto_purchase") or not safe or self.status.get("cleanup_pending"):
                     raise
                 self.settle_number()

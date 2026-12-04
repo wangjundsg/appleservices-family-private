@@ -71,6 +71,28 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(['buyMailbox', 'buyPhone'], self.paid)
         self.assertEqual(1, self.store.batches()[0]['counts']['succeeded'])
 
+    def test_forge_manifest_reuses_activation_handoff_and_resource_pipeline(self):
+        self.task['snapshot']['registration']['browser_mode'] = 'forge'
+        self.task['snapshot']['forge'] = {'workspaceId': 'fixture', 'projectId': 'fixture', 'token': 'fixture', 'locale': 'en-GB', 'timeZone': 'Europe/London'}
+        self.task.update(runtime_proxy='socks5://127.0.0.1:23456', runtime_proxy_auth={'username': 'fixture', 'password': 'fixture-proxy'})
+        def execute(action, executor, input_file, **options):
+            manifest = json.loads(Path(input_file).read_text(encoding='utf-8'))
+            self.assertEqual('forge', manifest['browser_mode'])
+            self.assertEqual('dashboard', manifest['handoff'])
+            self.assertTrue(manifest['accept_terms'])
+            self.assertEqual('en-GB', manifest['roxy']['locale'])
+            self.assertEqual('Europe/London', manifest['roxy']['timeZone'])
+            self.assertEqual('SOCKS5', manifest['roxy']['proxyInfo']['protocol'])
+            self.assertEqual(23456, manifest['roxy']['proxyInfo']['port'])
+            self.assertEqual('fixture-proxy', manifest['roxy']['proxyInfo']['proxyPassword'])
+            self.assertEqual(self.bridge, manifest['panel_bridge'])
+            self.assertFalse(options['allow_purchase'])
+            return {'status': 'ready', 'account_created': True, 'handoff_complete': True}
+        with patch('workbench_forge.preflight'):
+            result = run_create(self.store, self.task, self.seed, self.root / 'panel', self.bridge, call=self.provider, execute=execute, verify=lambda: {'activated': True, 'online': True, 'installation_visible': True})
+        self.assertEqual('succeeded', result['state'])
+        self.assertEqual(['buyMailbox', 'buyPhone'], self.paid)
+
     def test_online_activation_without_visible_device_is_not_reported_complete(self):
         run_create(self.store, self.task, self.seed, self.root / 'panel', self.bridge, call=self.provider,
                    execute=lambda *args, **kwargs:{'status':'ready','account_created':True,'handoff_complete':True},

@@ -53,6 +53,9 @@ func (s *Server) executeWorkbenchForward(parent context.Context, task workbenchT
 	defer cancel()
 	stage := "forward-preflight"
 	finish := func(state, reason string) {
+		if reason == "forward_superseded" {
+			state = "stopped"
+		}
 		if state == "failed" {
 			if waiting := forwardWaitingReason(reason); waiting != "" {
 				state, reason = "waiting", waiting
@@ -114,6 +117,10 @@ func (s *Server) executeWorkbenchForward(parent context.Context, task workbenchT
 		finish("failed", "forward_hme_read_required")
 		return
 	}
+	if err = call("forward_expected", map[string]any{"observed": previous}, nil); err != nil {
+		finish("failed", err.Error())
+		return
+	}
 	progress("forward-provision")
 	if err = call("forward_provision", map[string]any{"aliases": aliases}, nil); err != nil {
 		if forwardWaitingReason(err.Error()) != "" {
@@ -124,6 +131,15 @@ func (s *Server) executeWorkbenchForward(parent context.Context, task workbenchT
 		return
 	}
 	// Admission and source changes must be coordinated with the current readers.
+	if forwarding, ok := task.Snapshot["forwarding"].(map[string]any); ok && forwarding["expected"] != nil {
+		fresh, e := action("hme-list", "")
+		if e != nil || fresh.HideMyEmail == nil {
+			finish("failed", "forward_hme_read_required")
+			return
+		}
+		previous = fresh.HideMyEmail.SelectedForward
+		live = fresh
+	}
 	if err = call("forward_receipt_prepare", map[string]any{"aliases": aliases, "previous": previous}, nil); err != nil {
 		finish("failed", err.Error())
 		return

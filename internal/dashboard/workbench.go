@@ -63,8 +63,18 @@ func (s *Server) workbenchCall(ctx context.Context, request any, result any) err
 
 func (s *Server) initializeWorkbench(ctx context.Context) error {
 	settings, _ := s.registerSettings()
+	forge := map[string]any{"api": "http://127.0.0.1:50100", "locale": "en-US", "timeZone": "America/New_York"}
+	for _, key := range []string{"api", "workspaceId", "projectId", "locale", "timeZone", "token"} {
+		if value, ok := settings.Roxy[key]; ok {
+			forge[key] = value
+		}
+	}
+	if token := os.Getenv("ROXY_TOKEN"); token != "" {
+		forge["token"] = token
+	}
 	profile := map[string]any{
-		"registration":   map[string]any{"browser_mode": "local", "account_country": "US", "captcha_solver": "yes", "page_locale": "en-US", "egress_mode": "local", "local_browser_proxy": settings.Resources.LocalBrowserProxy},
+		"registration":   map[string]any{"browser_mode": "forge", "account_country": "US", "captcha_solver": "yes", "page_locale": "en-US", "egress_mode": "roxy", "local_browser_proxy": settings.Resources.LocalBrowserProxy},
+		"forge":          forge,
 		"resources":      map[string]any{"credentialFile": settings.Resources.CredentialFile, "heroKey": smsKey("hero"), "captchaKey": os.Getenv("YESCAPTCHA_KEY")},
 		"phoneCountries": []any{}, "mailWarehouses": []int{},
 		"backup": map[string]int{"retention": 2, "intervalMinutes": 60},
@@ -226,7 +236,8 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 		return
 	case path == "capabilities" && r.Method == "GET":
 		json.NewEncoder(w).Encode(map[string]any{
-			"registrationEngine": "chrome", "automaticActivation": true,
+			"registrationEngine": "forge", "registrationEngines": []string{"forge", "chrome"},
+			"registrationDefault": "forge", "browserModes": []string{"forge", "local"}, "automaticActivation": true,
 			"concurrencyMin": 1, "concurrencyMax": 4, "concurrencyDefault": 1,
 			"registrationRegions": []string{"US"},
 			"family": map[string]any{"specifiedRegions": []string{"US", "CN"}, "batchSize": 6,
@@ -390,6 +401,7 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 			ProxyNodeID            *string           `json:"proxyNodeId"`
 			ForwardAfterActivation *bool             `json:"forwardAfterActivation"`
 			Concurrency            *int              `json:"concurrency"`
+			BrowserMode            *string           `json:"browserMode"`
 			PhoneCountries         *[]map[string]any `json:"phoneCountries"`
 			MailWarehouses         *[]int            `json:"mailWarehouses"`
 		}
@@ -415,6 +427,9 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 		request = map[string]any{"operation": "create_batch", "requestKey": body.RequestKey, "kind": body.Kind, "count": body.Count, "accounts": body.Accounts}
 		if body.Concurrency != nil {
 			request["concurrency"] = *body.Concurrency
+		}
+		if body.BrowserMode != nil {
+			request["browserMode"] = *body.BrowserMode
 		}
 		if body.PhoneCountries != nil {
 			request["phoneCountries"] = *body.PhoneCountries
@@ -684,7 +699,8 @@ func (s *Server) executeWorkbenchTask(ctx context.Context, task workbenchTask) {
 		s.finishWorkbench(ctx, task, "failed", "preflight", "browser_runtime_unavailable", true)
 		return
 	}
-	if !workbenchChromeAvailable() {
+	registration, _ := task.Snapshot["registration"].(map[string]any)
+	if registration["browser_mode"] != "forge" && !workbenchChromeAvailable() {
 		s.finishWorkbench(ctx, task, "failed", "preflight", "chrome_unavailable", true)
 		return
 	}
