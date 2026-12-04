@@ -131,11 +131,15 @@ func (s *Server) serveRegistrationHandoff(w http.ResponseWriter, r *http.Request
 		json.NewEncoder(w).Encode(value)
 		return
 	}
-	if !s.handoffMu.TryLock() {
-		json.NewEncoder(w).Encode(map[string]any{"ok": false, "state": "unknown"})
+	// Creation workers have independent accounts; serialize shared native startup
+	// rather than treating another account's in-flight callback as an unknown write.
+	s.handoffMu.Lock()
+	defer s.handoffMu.Unlock()
+	if ctx.Err() != nil {
+		json.NewEncoder(w).Encode(map[string]any{"ok": false, "state": "unknown", "reason": "handoff_queue_timeout"})
 		return
 	}
-	defer s.handoffMu.Unlock()
+	account = s.handoffAccount(input)
 	mutating := body.Action == "attach" || body.Action == "start" || body.Action == "sms" || body.Action == "activate" || body.Action == "activate-saved" || body.Action == "resume"
 	mutating = mutating || body.Action == "restart-activation" || body.Action == "sms-restart" || body.Action == "request-sms"
 	mutating = mutating || body.Action == "subscription-cancel" || body.Action == "subscription-auth" || body.Action == "subscription-buy" || body.Action == "family-create" || body.Action == "family-share" || body.Action == "family-join" || body.Action == "family-join-storage"

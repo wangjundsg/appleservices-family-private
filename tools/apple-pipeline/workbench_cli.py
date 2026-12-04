@@ -12,6 +12,9 @@ def validate_profile(profile):
     if not isinstance(profile, dict):
         raise ValueError('invalid_profile')
     registration = profile.get('registration', {})
+    concurrency = profile.get('concurrency', 1)
+    if type(concurrency) is not int or not 1 <= concurrency <= 4:
+        raise ValueError('invalid_concurrency')
     if (registration.get('browser_mode') != 'local' or registration.get('account_country') != 'US'
             or registration.get('captcha_solver') != 'yes' or registration.get('egress_mode') != 'local'
             or registration.get('page_locale') not in ('en-US', 'zh-CN')):
@@ -47,6 +50,7 @@ def public_profile(profile):
         return None
     resources = profile.get('resources', {})
     return {k: profile.get(k) for k in ('version', 'registration', 'phoneCountries', 'mailWarehouses', 'backup')} | {
+        'concurrency': profile.get('concurrency', 1),
         'proxy': profile.get('proxy') or {},
         'resources': {'credentialFile': resources.get('credentialFile', ''),
                       'heroConfigured': bool(resources.get('heroKey')),
@@ -56,6 +60,13 @@ def public_profile(profile):
 
 def dispatch(store, request):
     operation = request['operation']
+
+    if operation == 'production_credentials':
+        with store.connection() as db:
+            row = db.execute('SELECT email,password FROM accounts WHERE id=?', (request['id'],)).fetchone()
+            if row is None:
+                raise ValueError('account_not_found')
+            return dict(row)
 
     if operation.startswith('forward_'):
         from workbench_forwarding import dispatch as forward_dispatch
@@ -208,6 +219,11 @@ def dispatch(store, request):
         store.save_profile(validate_profile(profile))
         return public_profile(store.profile())
     if operation == 'create_batch':
+        selections = {k: request[k] for k in ('concurrency', 'phoneCountries', 'mailWarehouses', 'proxyNodeId') if k in request}
+        if selections and request['kind'] not in ('create', 'proxy_check'):
+            raise ValueError('creation_selection_only')
+        if request['kind'] == 'proxy_check' and set(selections) - {'proxyNodeId'}:
+            raise ValueError('creation_selection_only')
         forward_after = request.get('forwardAfterActivation', True)
         if type(forward_after) is not bool:
             raise ValueError('forward_preference_invalid')
@@ -215,6 +231,9 @@ def dispatch(store, request):
             existing = db.execute('SELECT snapshot FROM batches WHERE request_key=?', (request['requestKey'],)).fetchone()
         if existing:
             original = json.loads(existing['snapshot'])
+            legacy_selections = {'proxyNodeId': original['_proxy_request']} if '_proxy_request' in original else {}
+            if original.get('_creationSelections', legacy_selections) != selections:
+                raise ValueError('idempotency_conflict')
             if original.get('_proxy_request') != request.get('proxyNodeId'):
                 raise ValueError('idempotency_conflict')
             if request['kind'] in ('create', 'activate') and original.get('forwardAfterActivation', True) != forward_after:
@@ -223,6 +242,12 @@ def dispatch(store, request):
         profile = store.profile()
         if profile is None:
             raise ValueError('profile_required')
+        profile['_creationSelections'] = selections
+        for key in ('concurrency', 'phoneCountries', 'mailWarehouses'):
+            if key in selections:
+                profile[key] = selections[key]
+        if selections and request['kind'] == 'create':
+            validate_profile(profile)
         if request['kind'] in ('create', 'activate'):
             profile['forwardAfterActivation'] = forward_after
         if request['kind'] == 'create' and not profile['phoneCountries']:
@@ -239,7 +264,7 @@ def dispatch(store, request):
                 if not resources.get(key):
                     resources[key] = provider_call(resources, action='credentials', provider=provider)['key']
         if 'proxyNodeId' in request:
-            if request['kind'] != 'proxy_check':
+            if request['kind'] not in ('proxy_check', 'create'):
                 raise ValueError('proxy_override_only_check')
             profile['proxy'] = {'nodeId': request['proxyNodeId']}
             profile['_proxy_request'] = request['proxyNodeId']
@@ -287,9 +312,9 @@ def dispatch(store, request):
     if operation == 'running':
         return store.running()
     if operation == 'recover':
-        from workbench_backup import exclusive_file
+        from workbench_concurrency import idle_runners
         try:
-            with exclusive_file(store.root.parent / ('.' + store.root.name + '-runner.lock')):
+            with idle_runners(store):
                 store.recover_interrupted()
         except OSError:
             return {'busy': True}
@@ -338,7 +363,7 @@ def dispatch(store, request):
     if operation == 'catalog':
         profile = store.profile()
         query = request['query']
-        if query.get('action') not in ('countries', 'phoneOffers', 'mailboxOffers', 'displayRate'):
+        if query.get('action') not in ('countries', 'phoneOffers', 'mailboxOffers', 'displayRate', 'displayCatalog'):
             raise ValueError('read_only_catalog_required')
         return provider_call(profile['resources'], **query)
     raise ValueError('unknown_operation')

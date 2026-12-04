@@ -132,6 +132,7 @@ func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
 			Password      string `json:"password"`
 			Region        string `json:"account_country"`
 			BrowserMode   string `json:"browser_mode"`
+			Method        string `json:"registration_method"`
 			Egress        string `json:"egress_mode"`
 			Proxy         string `json:"local_browser_proxy"`
 			ProxySnapshot struct {
@@ -155,6 +156,10 @@ func (s *Server) syncWorkbenchAccounts(ctx context.Context) error {
 			}
 			metadata["phoneOrder"], metadata["phoneProvider"] = input.SMS.Activation, input.SMS.Provider
 			metadata["browserMode"], metadata["registrationProxy"] = input.BrowserMode, input.Proxy
+			metadata["registrationMethod"] = input.Method
+			if input.Method == "" {
+				metadata["registrationMethod"] = "browser"
+			}
 			metadata["registrationEgress"] = input.Egress
 			if input.ProxySnapshot.Name != "" {
 				metadata["registrationProxy"] = input.ProxySnapshot.Name
@@ -203,6 +208,32 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 	}
 	var request map[string]any
 	switch {
+	case path == "family-preview" && r.Method == "POST":
+		var body familyPreviewInput
+		if !readJSON(w, r, &body) {
+			return
+		}
+		if err := s.syncWorkbenchAccounts(ctx); err != nil {
+			workbenchError(w, err)
+			return
+		}
+		result, err := s.previewFamily(ctx, body)
+		if err != nil {
+			workbenchError(w, err)
+			return
+		}
+		json.NewEncoder(w).Encode(result)
+		return
+	case path == "capabilities" && r.Method == "GET":
+		json.NewEncoder(w).Encode(map[string]any{
+			"registrationEngine": "chrome", "automaticActivation": true,
+			"concurrencyMin": 1, "concurrencyMax": 4, "concurrencyDefault": 1,
+			"registrationRegions": []string{"US"},
+			"family": map[string]any{"specifiedRegions": []string{"US", "CN"}, "batchSize": 6,
+				"automaticCandidateRegions": []string{"US"}, "cnOrganizerSync": true,
+				"cnSubscriptionPayment": "confirmation_required", "preview": "cached_read_only"},
+		})
+		return
 	case path == "forwarding" && r.Method == "GET":
 		request = map[string]any{"operation": "forward_catalog"}
 	case path == "forwarding" && r.Method == "POST":
@@ -352,12 +383,15 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		var body struct {
-			RequestKey             string   `json:"requestKey"`
-			Kind                   string   `json:"kind"`
-			Count                  int      `json:"count"`
-			Accounts               []string `json:"accounts"`
-			ProxyNodeID            *string  `json:"proxyNodeId"`
-			ForwardAfterActivation *bool    `json:"forwardAfterActivation"`
+			RequestKey             string            `json:"requestKey"`
+			Kind                   string            `json:"kind"`
+			Count                  int               `json:"count"`
+			Accounts               []string          `json:"accounts"`
+			ProxyNodeID            *string           `json:"proxyNodeId"`
+			ForwardAfterActivation *bool             `json:"forwardAfterActivation"`
+			Concurrency            *int              `json:"concurrency"`
+			PhoneCountries         *[]map[string]any `json:"phoneCountries"`
+			MailWarehouses         *[]int            `json:"mailWarehouses"`
 		}
 		if !readJSON(w, r, &body) {
 			return
@@ -379,6 +413,15 @@ func (s *Server) serveWorkbench(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		request = map[string]any{"operation": "create_batch", "requestKey": body.RequestKey, "kind": body.Kind, "count": body.Count, "accounts": body.Accounts}
+		if body.Concurrency != nil {
+			request["concurrency"] = *body.Concurrency
+		}
+		if body.PhoneCountries != nil {
+			request["phoneCountries"] = *body.PhoneCountries
+		}
+		if body.MailWarehouses != nil {
+			request["mailWarehouses"] = *body.MailWarehouses
+		}
 		if body.ForwardAfterActivation != nil {
 			request["forwardAfterActivation"] = *body.ForwardAfterActivation
 		}
@@ -453,6 +496,7 @@ func (s *Server) decorateWorkbenchAccounts(rows []map[string]any) {
 			row["activated"] = acceptedCheckpointReady(account.Dir, account.AppleID)
 			family, checked, stale := readFamilyCache(account)
 			row["family"], row["familyCheckedAt"], row["familyStale"] = family, checked, stale
+			row["production"] = s.productionAccount(account)
 		}
 	}
 }
@@ -463,12 +507,13 @@ func workbenchError(w http.ResponseWriter, err error) {
 }
 
 type workbenchTask struct {
-	ID       string         `json:"id"`
-	Attempt  string         `json:"attempt_id"`
-	Account  string         `json:"account_id"`
-	Kind     string         `json:"kind"`
-	Executor string         `json:"executor_id"`
-	Snapshot map[string]any `json:"snapshot"`
+	RunnerSlot int            `json:"runner_slot"`
+	ID         string         `json:"id"`
+	Attempt    string         `json:"attempt_id"`
+	Account    string         `json:"account_id"`
+	Kind       string         `json:"kind"`
+	Executor   string         `json:"executor_id"`
+	Snapshot   map[string]any `json:"snapshot"`
 }
 
 func (s *Server) finishWorkbench(ctx context.Context, task workbenchTask, state, stage, reason string, retryable bool) {
@@ -476,6 +521,8 @@ func (s *Server) finishWorkbench(ctx context.Context, task workbenchTask, state,
 }
 
 func (s *Server) maintainWorkbench(ctx context.Context) {
+	active := 0
+	completed := make(chan struct{}, 4)
 	var unlock func()
 	var backupChecked time.Time
 	var handoffChecked time.Time
@@ -490,6 +537,8 @@ func (s *Server) maintainWorkbench(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-completed:
+			active--
 		case <-ticker.C:
 		}
 		if _, err := os.Stat(filepath.Join(s.workbenchRoot(), "workbench.sqlite3")); err != nil {
@@ -508,8 +557,10 @@ func (s *Server) maintainWorkbench(ctx context.Context) {
 		var recovery struct {
 			Busy bool `json:"busy"`
 		}
-		if err := s.workbenchCall(ctx, map[string]any{"operation": "recover"}, &recovery); err != nil || recovery.Busy {
-			continue
+		if active == 0 {
+			if err := s.workbenchCall(ctx, map[string]any{"operation": "recover"}, &recovery); err != nil || recovery.Busy {
+				continue
+			}
 		}
 		if time.Since(handoffChecked) >= 15*time.Second {
 			handoffChecked = time.Now()
@@ -517,15 +568,22 @@ func (s *Server) maintainWorkbench(ctx context.Context) {
 			_ = s.workbenchCall(ctx, map[string]any{"operation": "handoff_reconcile"}, nil)
 			_ = s.workbenchCall(ctx, map[string]any{"operation": "forward_automatic"}, nil)
 		}
-		if time.Since(backupChecked) >= time.Minute {
+		if active == 0 && time.Since(backupChecked) >= time.Minute {
 			backupChecked = time.Now()
 			s.maintainWorkbenchBackup(ctx)
 		}
 		var task workbenchTask
+		if active >= 4 {
+			continue
+		}
 		if err := s.workbenchCall(ctx, map[string]any{"operation": "claim", "panelRoot": s.registerRoot()}, &task); err != nil || task.ID == "" {
 			continue
 		}
-		s.executeWorkbenchTask(ctx, task)
+		active++
+		s.trackRunner(func() {
+			s.executeWorkbenchTask(ctx, task)
+			completed <- struct{}{}
+		})
 	}
 }
 

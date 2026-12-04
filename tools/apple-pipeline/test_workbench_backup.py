@@ -70,6 +70,8 @@ class BackupTests(unittest.TestCase):
             self.backups.restore(name)
         self.backups.restore(name, offline=True)
         self.assertEqual('needs_review', self.store.batches()[0]['tasks'][0]['state'])
+        with self.store.connection() as db:
+            self.assertEqual(0, db.execute('SELECT count(*) FROM execution_slots').fetchone()[0])
 
     def test_mutated_asset_fails_without_losing_previous(self):
         before = self.backups.create()

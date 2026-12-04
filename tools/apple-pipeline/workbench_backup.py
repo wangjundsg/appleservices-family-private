@@ -248,6 +248,8 @@ class Backups:
                         db.execute("UPDATE tasks SET state='needs_review',retryable=0,reason='restored_requires_readback' WHERE state IN ('running','queued','waiting')")
                         db.execute("UPDATE attempts SET state='needs_review' WHERE state='running'")
                         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                        if 'execution_slots' in tables:
+                            db.execute('DELETE FROM execution_slots')
                         if 'gift_cards' in tables:
                             db.execute("UPDATE gift_cards SET state='needs_review',reason='restored_requires_readback' WHERE state IN ('available','bound')")
                         if 'mail_handoffs' in tables:

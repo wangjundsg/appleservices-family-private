@@ -11,6 +11,38 @@ from workbench_cli import dispatch
 
 
 class WorkbenchEncodingTests(unittest.TestCase):
+    def test_legacy_proxy_request_replay_keeps_original_snapshot(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(root)
+            snapshot = {'_proxy_request':'node-'+'a'*64}
+            batch = store.create_batch('legacy-proxy-fixture','proxy_check',1,snapshot)
+            result = dispatch(store, {'operation':'create_batch','requestKey':'legacy-proxy-fixture',
+                'kind':'proxy_check','count':1,'proxyNodeId':snapshot['_proxy_request']})
+            self.assertEqual(batch,result['id'])
+
+    def test_creation_selection_is_frozen_and_does_not_change_defaults(self):
+        with tempfile.TemporaryDirectory() as root:
+            store = Store(root)
+            original = {'registration': {'browser_mode':'local','account_country':'US','captcha_solver':'yes',
+                'egress_mode':'local','page_locale':'en-US','local_browser_proxy':'http://127.0.0.1:12345'},
+                'phoneCountries':[{'provider':'hero','id':'1','iso':'GB','service':'wx'}], 'mailWarehouses':[2],
+                'backup':{'retention':2,'intervalMinutes':60},
+                'resources':{'heroKey':'fixture','otpGmailKey':'fixture','captchaKey':'fixture'}}
+            store.save_profile(original)
+            request = {'operation':'create_batch','requestKey':'selection-fixture','kind':'create','count':3,
+                       'concurrency':3,'mailWarehouses':[4]}
+            first = dispatch(store, request)
+            self.assertEqual(first, dispatch(store, request))
+            snapshot = store.claim()['snapshot']
+            self.assertEqual(3, snapshot['concurrency'])
+            self.assertEqual([4], snapshot['mailWarehouses'])
+            self.assertEqual([2], store.profile()['mailWarehouses'])
+            with self.assertRaisesRegex(ValueError, 'idempotency_conflict'):
+                dispatch(store, {**request, 'concurrency':2})
+            for value in (0, 5, True, '3'):
+                with self.assertRaisesRegex(ValueError, 'invalid_concurrency'):
+                    dispatch(store, {**request, 'requestKey':'invalid-selection', 'concurrency':value})
+
     def test_batch_freezes_resolved_provider_keys_without_purchasing(self):
         with tempfile.TemporaryDirectory() as root:
             store=Store(root)

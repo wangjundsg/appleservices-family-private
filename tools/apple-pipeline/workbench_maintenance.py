@@ -88,8 +88,9 @@ def require_workers_stopped(store):
 def restore_backup(store, name, panel_root=None):
     # Sibling lock files remain open throughout the directory swap on Windows.
     with ExitStack() as locks:
-        for kind in ('scheduler', 'runner'):
-            locks.enter_context(exclusive_file(store.root.parent / ('.' + store.root.name + '-' + kind + '.lock')))
+        from workbench_concurrency import idle_runners
+        locks.enter_context(exclusive_file(store.root.parent / ('.' + store.root.name + '-scheduler.lock')))
+        locks.enter_context(idle_runners(store))
         require_workers_stopped(store)
         return Backups(store, store.root.parent / 'workbench-backups').restore(
             name, offline=True, registry_path=store.root.parent / 'accounts.json', panel_root=panel_root)

@@ -54,7 +54,8 @@ CREATE TABLE IF NOT EXISTS tasks (
  stage TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
  retryable INTEGER NOT NULL DEFAULT 0, retry_of TEXT REFERENCES tasks(id),
  created_at REAL NOT NULL, updated_at REAL NOT NULL, UNIQUE(batch_id,ordinal));
-CREATE UNIQUE INDEX IF NOT EXISTS one_running_task ON tasks((1)) WHERE state='running';
+CREATE TABLE IF NOT EXISTS execution_slots (
+ slot INTEGER PRIMARY KEY CHECK(slot BETWEEN 0 AND 3), task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id));
 CREATE TABLE IF NOT EXISTS attempts (
  id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), ordinal INTEGER NOT NULL,
  state TEXT NOT NULL, started_at REAL NOT NULL, finished_at REAL, UNIQUE(task_id,ordinal));
@@ -122,6 +123,7 @@ class Store:
             if version not in (0, 1):
                 raise ValueError('unsupported_database_version')
             db.executescript(SCHEMA)
+            db.execute('DROP INDEX IF EXISTS one_running_task')
             # Rebuild only the constrained parent table; child FK names stay intact.
             definition = db.execute("SELECT sql FROM sqlite_master WHERE name='batches'").fetchone()[0]
             if "'forward'" not in definition:
@@ -175,6 +177,8 @@ class Store:
                 raise
 
     def create_batch(self, request_key, kind, count, snapshot, account_ids=None, _db=None):
+        if type(snapshot.get('concurrency', 1)) is not int or not 1 <= snapshot.get('concurrency', 1) <= 4:
+            raise ValueError('invalid_concurrency')
         if kind == 'family':
             snapshot = {**snapshot, '_systemRecovery': True}
         if not isinstance(request_key, str) or not 8 <= len(request_key) <= 200:
@@ -193,6 +197,11 @@ class Store:
             existing = db.execute('SELECT id,request_hash FROM batches WHERE request_key=?', (request_key,)).fetchone()
             if existing:
                 original = db.execute('SELECT snapshot FROM batches WHERE id=?', (existing['id'],)).fetchone()
+                frozen = json.loads(original['snapshot'])
+                legacy_selections = {'proxyNodeId': frozen['_proxy_request']} if '_proxy_request' in frozen else {}
+                if ('_creationSelections' in snapshot and snapshot['_creationSelections'] != frozen.get('_creationSelections', legacy_selections)
+                        or 'forwardAfterActivation' in snapshot and snapshot['forwardAfterActivation'] != frozen.get('forwardAfterActivation', True)):
+                    raise ValueError('idempotency_conflict')
                 # The server may have saved a new profile since the response was
                 # lost. Compare the request against its ORIGINAL frozen profile.
                 replay = hashlib.sha256(encode([kind, count, json.loads(original['snapshot']), account_ids]).encode()).hexdigest()
@@ -257,18 +266,30 @@ class Store:
 
     def claim(self):
         with self.transaction() as db:
-            if db.execute("SELECT 1 FROM tasks WHERE state='running'").fetchone():
-                return None
+            active = db.execute("SELECT t.batch_id,b.kind,b.snapshot FROM tasks t JOIN batches b ON b.id=t.batch_id WHERE t.state='running'").fetchall()
             row = db.execute("SELECT t.*,b.kind,b.snapshot FROM tasks t JOIN batches b ON b.id=t.batch_id "
                              "WHERE t.state='queued' AND b.stopped=0 ORDER BY b.created_at,t.ordinal LIMIT 1").fetchone()
             if row is None:
                 return None
+            snapshot = json.loads(row['snapshot'])
+            limit = snapshot.get('concurrency', 1) if row['kind'] == 'create' else 1
+            if type(limit) is not int or not 1 <= limit <= 4:
+                raise ValueError('invalid_concurrency')
+            # One batch owns the creation lane; non-create operations stay exclusive.
+            if active and (row['kind'] != 'create' or len(active) >= limit or
+                           any(r['kind'] != 'create' or r['batch_id'] != row['batch_id'] for r in active)):
+                return None
+            occupied = {r[0] for r in db.execute('SELECT slot FROM execution_slots')}
+            slot = next((n for n in range(4) if n not in occupied), None)
+            if slot is None:
+                return None
             now, attempt = time.time(), identifier('attempt')
+            db.execute('INSERT INTO execution_slots VALUES(?,?)', (slot, row['id']))
             db.execute("UPDATE tasks SET state='running',updated_at=? WHERE id=?", (now, row['id']))
             ordinal = db.execute('SELECT count(*) FROM attempts WHERE task_id=?', (row['id'],)).fetchone()[0] + 1
             db.execute('INSERT INTO attempts VALUES(?,?,?,?,?,NULL)', (attempt, row['id'], ordinal, 'running', now))
             self._event(db, row['id'], attempt, 'running', '', '', now)
-            return {**dict(row), 'state': 'running', 'attempt_id': attempt, 'snapshot': json.loads(row['snapshot'])}
+            return {**dict(row), 'state': 'running', 'attempt_id': attempt, 'snapshot': snapshot, 'runner_slot': slot}
 
     @staticmethod
     def _event(db, task, attempt, state, stage, reason, now):
@@ -289,6 +310,7 @@ class Store:
                                  (state, now, attempt, task)).rowcount
             if changed != 1:
                 raise ValueError('attempt_not_running')
+            db.execute('DELETE FROM execution_slots WHERE task_id=?', (task,))
             db.execute('UPDATE tasks SET state=?,stage=?,reason=?,retryable=?,updated_at=? WHERE id=?',
                        (state, stage, reason, int(retryable), now, task))
             self._event(db, task, attempt, state, stage, reason, now)
@@ -339,6 +361,7 @@ class Store:
                 self._event(db, task['id'], None, 'needs_review', '', 'interrupted_requires_readback', now)
             db.execute("UPDATE tasks SET state='needs_review',retryable=0,reason='interrupted_requires_readback',updated_at=? WHERE state='running'", (now,))
             db.execute("UPDATE attempts SET state='needs_review',finished_at=? WHERE state='running'", (now,))
+            db.execute('DELETE FROM execution_slots')
 
     def continue_waiting(self, task):
         # This is admission to the existing executor, never an override for an

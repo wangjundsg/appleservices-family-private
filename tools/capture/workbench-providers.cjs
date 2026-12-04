@@ -162,6 +162,26 @@ class Providers {
       throw fail('display_rate_unavailable');
     return {vndPerUsd,updatedAt,source};
   }
+  async displayCatalog() {
+    const requests = await Promise.allSettled([
+      this.countries('hero'), this.countries('otpgmail'), this.mailboxOffers(), this.displayRate()
+    ]);
+    const [hero, otp, mail, rateResult] = requests;
+    const rate = rateResult.status === 'fulfilled' ? rateResult.value : null;
+    const names = new Intl.DisplayNames(['zh-CN'], {type:'region'});
+    const quote = (price, currency) => ({originalPrice:positive(price)?Number(price):null, originalCurrency:currency,
+      priceUsd:positive(price)?currency==='USD'?Number(price):currency==='VND'&&rate?Number(price)/rate.vndPerUsd:null:null,
+      priceSource:currency==='USD'?'provider_quote':rate?'converted_provider_quote':'exchange_rate_unavailable'});
+    const countries = [hero, otp].flatMap(result => result.status === 'fulfilled' ? result.value : [])
+      .map(row => ({...row, name: /^[A-Z]{2}$/.test(row.iso || '') ? names.of(row.iso) : row.name,
+        ...quote(row.price,row.currency)}));
+    const mailboxes = mail.status === 'fulfilled' ? (mail.value.offers || []).map(row => ({...row,
+      ...quote(row.priceVnd,'VND')})) : [];
+    const labels = ['hero','otpgmail','mailboxes','exchangeRate'];
+    const errors = requests.flatMap((result,index) => result.status === 'rejected' ? [{source:labels[index],
+      reason:/^[a-zA-Z_0-9]{1,100}$/.test(result.reason?.code || '')?result.reason.code:'catalog_unavailable'}] : []);
+    return {countries,mailboxes,exchangeRate:rate,errors,checkedAt:Math.floor(Date.now()/1000)};
+  }
   async buyMailbox(warehouse,intent) {
     if (!Number.isSafeInteger(warehouse) || warehouse<1 || !safeID(intent)) throw fail('provider_selection_invalid');
     return this.otp('orders',{intent,body:{service:'wx',domain:'gmail.com',warehouse,quantity:1}});
@@ -179,6 +199,7 @@ async function dispatch(input, options) {
     case 'credentials':return {key:provider.key(input.provider)};
     case 'mailboxOffers':return provider.mailboxOffers();
     case 'displayRate':return provider.displayRate();
+    case 'displayCatalog':return provider.displayCatalog();
     case 'buyMailbox':return provider.buyMailbox(input.warehouse,input.intent);
     case 'readMailbox':return provider.otp('orders/'+input.id);
     case 'nextMailboxCode':return provider.otp('orders/'+input.id+'/next-code',{body:{confirmFee:false}});

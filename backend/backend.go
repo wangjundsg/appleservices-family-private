@@ -11,6 +11,7 @@ import (
 type Config = dashboard.Config
 type ForwardingReadback = dashboard.ForwardingReadback
 type DeviceAccount = dashboard.DeviceAccount
+type ProductionAccount = dashboard.ProductionAccount
 
 type Backend struct{ server *dashboard.Server }
 
@@ -41,4 +42,12 @@ func (b *Backend) Password(ctx context.Context, workspace, appleID string) (stri
 
 func (b *Backend) DeviceCode(ctx context.Context, workspace, appleID string) (string, error) {
 	return b.server.DeviceCode(ctx, workspace, appleID)
+}
+
+func (b *Backend) ProductionAccounts(ctx context.Context) ([]ProductionAccount, error) {
+	return b.server.ProductionAccounts(ctx)
+}
+
+func (b *Backend) ProductionPassword(ctx context.Context, workspace, appleID string) (string, error) {
+	return b.server.ProductionPassword(ctx, workspace, appleID)
 }

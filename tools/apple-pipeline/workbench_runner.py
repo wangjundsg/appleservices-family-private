@@ -10,7 +10,7 @@ import time
 
 from workbench_store import Store
 from workbench_supply import Acquisition, ResourceError, provider_call
-from workbench_backup import exclusive_file
+from workbench_concurrency import runner_lock
 
 
 def classify(receipt):
@@ -280,7 +280,7 @@ def main():
     try:
         if task['kind'] == 'create' and request.get('allowPurchase') is not True:
             raise ResourceError('purchase_disabled')
-        with exclusive_file(store.root.parent / ('.' + store.root.name + '-runner.lock')):
+        with runner_lock(store, task):
             if task['kind'] == 'activate':
                 run_activation(store, task, request['executor'], args.panel_root, request['bridge'])
                 return 0

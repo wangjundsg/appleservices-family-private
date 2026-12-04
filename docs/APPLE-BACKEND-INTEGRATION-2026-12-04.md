@@ -35,7 +35,7 @@ Both receipt prepares must succeed before the Apple contact/switch writes. 8788 
 
 New create/activate API batches default `forwardAfterActivation:true`; explicit false defers configuration. Success atomically records an automatic-forwarding intent. Maintenance schedules it idempotently, with a durable reason if configuration is unavailable. Historical snapshots without this flag are not retroactively acted upon. The existing batch-forwarding entry remains available.
 
-Automatic Apple terms handling remains on the authorized `AuthenticateAndAcceptTerms`/existing CLI paths. Registration remains serial. Fresh activation recovery, original identities/resources, subprocess IPv4, Chrome/Clash routing, and device OTP separation are preserved.
+Automatic Apple terms handling remains on the authorized `AuthenticateAndAcceptTerms`/existing CLI paths. Registration defaults to serial; the second-round contract in `APPLE-ROUND2-BACKEND.md` adds bounded, isolated Chrome creation concurrency. Fresh activation recovery, original identities/resources, subprocess IPv4, Chrome/Clash routing, and device OTP separation are preserved.
 
 ## Validation and deployment boundary
 
